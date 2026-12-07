@@ -1,0 +1,3178 @@
+/*
+ * Copyright (c) 2020 ARM Limited
+ * All rights reserved
+ *
+ * The license below extends only to copyright in the software and shall
+ * not be construed as granting a license to any other intellectual
+ * property including but not limited to intellectual property relating
+ * to a hardware implementation of the functionality of the software
+ * licensed hereunder.  You may use the software subject to the license
+ * terms below provided that you ensure that this notice is replicated
+ * unmodified and in its entirety in all distributions of the software,
+ * modified or unmodified, in source code or in binary form.
+ *
+ * Copyright (c) 1999-2013 Mark D. Hill and David A. Wood
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are
+ * met: redistributions of source code must retain the above copyright
+ * notice, this list of conditions and the following disclaimer;
+ * redistributions in binary form must reproduce the above copyright
+ * notice, this list of conditions and the following disclaimer in the
+ * documentation and/or other materials provided with the distribution;
+ * neither the name of the copyright holders nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+ machine(MachineType:L1Cache, "MESI Directory L1 Cache CMP")
+ : CacheMemory * cache;
+   RubyPrefetcher * prefetcher;
+   RubyBingoPrefetcher * bingoPrefetcher;
+   bool enable_prefetch := "False";
+   bool enable_setStorePattern := "False";
+   int l2_select_num_bits;
+   Cycles l1_request_latency := 2;
+   Cycles l1_response_latency := 2;
+   Cycles to_l2_latency := 1;
+
+   DynamicGroupTables * dynamicgrouptable;
+
+   bool enable_in_network_filter;
+   bool enable_leader_inform_followers;
+   bool enable_allocate_for_dropped;
+   bool enable_profile_all_requests;
+   bool enable_Load_with_pattern;
+
+   bool enable_hardware_prefetch_multicast;
+   bool enable_store_pc_in_cacheline;
+   bool enable_enqueue_with_pc;
+
+   // Message Buffers between the L1 and the L0 Cache
+   // From the L1 cache to the L0 cache
+   MessageBuffer * bufferToL0, network="To";
+
+   // From the L0 cache to the L1 cache
+   MessageBuffer * bufferFromL0, network="From";
+
+   // From the prefetcher to the L1 cache
+   MessageBuffer * prefetchQueue;
+
+   // Message queue from this L1 cache TO the network / L2
+   MessageBuffer * requestToL2, network="To", virtual_network="0",
+        vnet_type="request";
+
+   MessageBuffer * responseToL2, network="To", virtual_network="1",
+        vnet_type="response";
+   MessageBuffer * unblockToL2, network="To", virtual_network="2",
+        vnet_type="l1unblock-l2fwdrequest";
+
+   // To this L1 cache FROM the network / L2
+   MessageBuffer * requestFromL2, network="From", virtual_network="2",
+        vnet_type="l1unblock-l2fwdrequest";
+   MessageBuffer * responseFromL2, network="From", virtual_network="1",
+        vnet_type="response";
+
+{
+  // STATES
+  state_declaration(State, desc="Cache states", default="L1Cache_State_I") {
+    // Base states
+    I, AccessPermission:Invalid, desc="L1 cache entry Idle";
+    S, AccessPermission:Read_Only, desc="Line is present in shared state in L1 and L0";
+    SS, AccessPermission:Read_Only, desc="Line is present in shared state in L1 but not L0";
+    E, AccessPermission:Read_Only, desc="Line is present in exclusive state in L1 and L0";
+    EE, AccessPermission:Read_Write, desc="Line is present in exclusive state in L1 but not L0";
+    M, AccessPermission:Maybe_Stale, desc="Line is present in modified state in L1 and present in L0", format="!b";
+    MM, AccessPermission:Read_Write, desc="Line is present in modified state in L1 but not present in L0", format="!b";
+
+    // Transient States
+    IS, AccessPermission:Busy, desc="L1 idle, issued GETS, have not seen response yet";
+    IM, AccessPermission:Busy, desc="L1 idle, issued GETX, have not seen response yet";
+    SM, AccessPermission:Read_Only, desc="L1 idle, issued GETX, have not seen response yet";
+    IS_I, AccessPermission:Busy, desc="L1 idle, issued GETS, saw Inv before data because directory doesn't block on GETS hit";
+    M_I, AccessPermission:Busy, desc="L1 replacing, waiting for ACK";
+    SINK_WB_ACK, AccessPermission:Busy, desc="This is to sink WB_Acks from L2";
+
+    // For all of the following states, invalidate
+    // message has been sent to L0 cache. The response
+    // from the L0 cache has not been seen yet.
+    S_IL0, AccessPermission:Busy, desc="Shared in L1, invalidation sent to L0, have not seen response yet";
+    E_IL0, AccessPermission:Busy, desc="Exclusive in L1, invalidation sent to L0, have not seen response yet";
+    M_IL0, AccessPermission:Busy, desc="Modified in L1, invalidation sent to L0, have not seen response yet";
+    MM_IL0, AccessPermission:Read_Write, desc="Invalidation sent to L0, have not seen response yet";
+    SM_IL0, AccessPermission:Busy, desc="Invalidation sent to L0, have not seen response yet";
+    
+    // Transient states in which block is being prefetched.
+    PF_ISS, AccessPermission:Busy, desc="Issued GETS, have not seen response yet";
+    PF_ISS_I, AccessPermission:Busy, desc="Issued GETS, saw INV before data";
+  }
+
+  // EVENTS
+  enumeration(Event, desc="Cache events") {
+    // Requests from the L0 cache
+    Load,            desc="Load request";
+    Store,           desc="Store request";
+    WriteBack,       desc="Writeback request";
+
+    // Add for non-silent eviction
+    L0_Nonsilent_Evict,       desc="Writeback request";
+
+    Ifetch,          desc="I-fetch request from the home processor";
+
+    // Responses from the L0 Cache
+    // L0 cache received the invalidation message
+    // and has sent the data.
+    L0_DataAck,      desc="L0 received INV message";
+    L0_NewVictimDataNak, desc="L0 received INV data by new victim";
+
+    Inv,           desc="Invalidate request from L2 bank";
+
+    // internally generated requests:
+    L0_Invalidate_Own,  desc="Invalidate line in L0, due to this cache's (L1) requirements";
+    L0_Invalidate_Else, desc="Invalidate line in L0, due to another cache's requirements";
+    L1_Replacement,     desc="Invalidate line in this cache (L1), due to another cache's requirements";
+    L0_Invalidate_Prepush,  desc="Invalidate line in L0, due to this cache's (L1) requirements for Prepush";
+    L1_Replacement_Prepush, desc="Invalidate line in this cache (L1) due to Prepush";
+
+    // other requests
+    Fwd_GETX,   desc="GETX from other processor";
+    Fwd_GETS,   desc="GETS from other processor";
+    Fwd_GET_INSTR,   desc="GET_INSTR from other processor";
+
+    Data,       desc="Data for processor";
+    Data_Exclusive,       desc="Data for processor";
+    Data_Exclusive_prefetcht1,       desc="Data for processor, but for prefetcht1";
+    DataS_fromL1,       desc="data for GETS request, need to unblock directory";
+    DataS_fromL1_StateI,       desc="data for GETS request but in I state, need to unblock directory";
+    DataS_fromL1_prefetcht1, desc="data for GETS request, need to unblock directory, but for prefetcht1";
+    Data_all_Acks,       desc="Data for processor, all acks";
+    Data_all_Acks_prefetcht1,       desc="Data for processor, all acks, but for prefetcht1";
+
+    L0_Ack,        desc="Ack for processor";
+    L0_Nak,        desc="Nak for processor";
+    L0_New_Victim,        desc="New victim for processor";
+    Ack,        desc="Ack for processor";
+    Ack_all,      desc="Last ack for processor";
+
+    WB_Ack,        desc="Ack for replacement";
+
+    // hardware transactional memory
+    L0_DataCopy,     desc="Data Block from L0. Should remain in M state.";
+
+    // L0 cache received the invalidation message and has
+    // sent a NAK (because of htm abort) saying that the data
+    // in L1 is the latest value.
+    L0_DataNak,      desc="L0 received INV message, specifies its data is also stale";
+
+    // Prepushed response data from L2
+    Data_Prepush,   desc="shared data prepushed by L2, for outstanding transactions";
+    Data_Prepush_prefetcht1,   desc="shared data prepushed by L2, for outstanding transactions, but for prefetcht1";
+    Install_Prepush_Data,   desc="Install shared data prepushed by L2";
+    Prepush_Redundancy_Drop,      desc="drop data";
+    Demand_Redundancy_Drop,      desc="drop data";
+    Prepush_Deadlock_Drop, desc="Drop prepush data to avoid deadlock";
+
+    // Invalidate the line in the cache due to prefetch.
+    PF_L1_Replacement;
+    // Invalidate the line in L0 due to own prefetch requirements
+    PF_L0_Invalidate_Own;
+
+    // Add prefetcher at L2.
+    PF_Load,         desc="load request from prefetcher.";
+    PF_Load_MulticastTry,         desc="load request from prefetcher, try multicast.";
+    PF_Load_Wait,         desc="load request from prefetcher, but wait for response.";
+    Wait_GetS, desc="This is a GetS from Guest which doesn't send request";
+    Prepush_GetS, desc="This is a GetS from the Host";
+    Timeout, desc="Timeout! Should send the request itself";
+    Demand_Wait, desc="Request in the waitlist, just wait for the response";
+    SwitchHost_Request, desc="Switch Host Request timeout";
+
+    //PrefetchT1 Support
+    GetS_prefetcht1, desc="This is a prefetcht1 request and it needs multicast";
+    GetS_prefetcht1_block, desc="This is a prefetcht1 request and it needs multicast, allocate but do not send";
+    GetS_prefetcht1_drop, desc="This is a prefetcht1 request and it needs multicast, drop because from a follower";
+
+    //Add for multicasting for all PCs
+    GetS_Multicast_Try, desc="Profile for the opportunity of multicast";
+    GetS_Multicast_Try_block, desc="This is a prefetcht1 request and it needs multicast, allocate but do not send";
+    GetS_Multicast_Try_drop, desc="This is a prefetcht1 request and it needs multicast, drop because from a follower";
+
+    //Dynamic Group Multicast Configuration
+    Config_Req_Evict_VNR, desc="Configuration Request for eviction from request VN";
+    Config_Req_Allo_VNR, desc="Configuration Request for allocation from request VN";
+    Config_Req_Evict_VND, desc="Configuration Request for eviction from response VN";
+    Config_Req_Allo_VND, desc="Configuration Request for allocation from response VN";
+    Config_Req_Inv_VNR, desc="Configuration Invalidation for allocation from request VN";
+    Config_Req_Inv_VND, desc="Configuration Invalidation for eviction from response VN";
+    Config_Req_Inv_VNR_Drop, desc="Configuration Invalidation for allocation from request VN for Drop";
+    Config_Req_Inv_VND_Drop, desc="Configuration Invalidation for eviction from response VN for Drop";
+
+    Config_Single, desc="Configuration Request for single group";
+  }
+
+  // TYPES
+
+  // CacheEntry
+  structure(Entry, desc="...", interface="AbstractCacheEntry" ) {
+    State CacheState,        desc="cache state";
+    DataBlock DataBlk,       desc="data for the block";
+    bool Dirty, default="false",   desc="data is dirty";
+    bool isPrefetch, default="false", desc="data is prefetched & not accessed";
+
+    bool load_profile_enabled, default="false",   desc="counting life time";
+    bool timeout_wait, default="false",   desc="timeout request has been sent, drop multicast data";
+
+    Tick start_ticks, desc="record the start tick";
+
+    Tick ticks_used, desc="record the time consumed";
+
+    Addr install_pc, desc="recorded multicast pc";
+
+    bool multicasted, default="false", desc="Is multicast data";
+    bool accessed, default="false", desc="Being accessed";
+    bool request_sent, default="false", desc="Request sent";
+
+    bool isCoherent() {
+      if (CacheState == State:IS || CacheState == State:IM || 
+          CacheState == State:IS_I || CacheState == State:PF_ISS ||
+          CacheState == State:PF_ISS_I) {
+        return true;
+      } else {
+        return false;
+      }
+    }
+
+    bool isEvictableForPrepush() {
+      if (CacheState == State:I || CacheState == State:S ||
+          CacheState == State:SS || CacheState == State:S_IL0 ||
+          CacheState == State:M || CacheState == State:MM || 
+          CacheState == State:E || CacheState == State:EE) {
+        return true;
+      } else {
+        return false;
+      }
+    }
+
+    bool getUpperOwn() {
+      if (CacheState == State:S || CacheState == State:M ||
+          CacheState == State:E) {
+        return true;
+      } else {
+        return false;
+      }
+    }
+
+    State getL1CacheState() {
+        return CacheState;
+    }
+
+    std::string getCacheStateString() {
+      return L1Cache_State_to_string(CacheState);
+    }
+  }
+
+  // TBE fields
+  structure(TBE, desc="...") {
+    Addr addr,              desc="Physical address for this TBE";
+    State TBEState,        desc="Transient state";
+    DataBlock DataBlk,                desc="Buffer for the data block";
+    bool Dirty, default="false",   desc="data is dirty";
+    int pendingAcks, default="0", desc="number of pending acks";
+  }
+
+  structure(TBETable, external="yes") {
+    TBE lookup(Addr);
+    void allocate(Addr);
+    void deallocate(Addr);
+    bool isPresent(Addr);
+    bool areNSlotsAvailable(int, Tick);
+  }
+
+  TBETable TBEs, template="<L1Cache_TBE>", constructor="m_number_of_TBEs";
+
+  int l2_select_low_bit, default="RubySystem::getBlockSizeBits()";
+
+  Tick clockEdge();
+  Cycles ticksToCycles(Tick t);
+  void set_cache_entry(AbstractCacheEntry a);
+  void unset_cache_entry();
+  void set_tbe(TBE a);
+  void unset_tbe();
+  void wakeUpBuffers(Addr a);
+  void wakeUpAllBuffers(Addr a);
+  void profileMsgDelay(int virtualNetworkType, Cycles c);
+  bool isProfile(Addr pc, Addr vaddr);
+  bool isProfilingEnabled();
+  void prepushCoherenceSanityCheck(Addr addr, MachineID mid);
+  int cal_distance(MachineID requestor, MachineID homeid, int numofcores);
+  Cycles curCycle();
+  int cyclesToInt(Cycles c);
+
+  void waitlist_register_hpm(Addr addr, Addr vaddr, RubyAccessMode AccessMode, PrefetchBit Prefetch, Addr pc, Cycles register_cycle);
+  void waitlist_deregister(Addr addr);
+  bool is_in_waitlist(Addr addr);
+  bool check_timeout_hpm(Cycles curtick);
+  void update_waitlist_hostswitch_hpm(MachineID m_id, MachineID receive_id, Addr register_pc, NetDest config_setting, NetDest config_valid, MachineType machinetype, int l2_select_low_bit, int l2_select_num_bits, NodeID clusterID);
+  void update_waitlist_forInvalidPattern_hpm(MachineID m_id, MachineID receive_id, Addr register_pc, MachineType machinetype, int l2_select_low_bit, int l2_select_num_bits, NodeID clusterID);
+  bool check_host_switch_demand_req();
+  bool is_waitlist_inv_pattern();
+  void pop_waitlist(Addr addr);
+  void deallocate_hostswitch_waitlist();
+  Addr gettimeout_waitlist_addr();
+  Addr gettimeout_waitlist_vaddr();
+  RubyAccessMode gettimeout_waitlist_AccessMode();
+  PrefetchBit gettimeout_waitlist_Prefetch();
+  Addr gettimeout_waitlist_pc();
+  Addr switchhost_waitlist_addr();
+  Addr switchhost_waitlist_vaddr();
+  RubyAccessMode switchhost_waitlist_AccessMode();
+  PrefetchBit switchhost_waitlist_Prefetch();
+  Addr switchhost_waitlist_pc();
+
+  bool isCoherent(AbstractCacheEntry *cache_entry) {
+    return cache_entry.isCoherent();
+  }
+
+  // need TBE for eviction states: E, EE, M, MM, IM, SM, M_IL0, MM_IL0, SM_IL0
+  bool needTBE(State state) {
+    if (state == State:E || state == State:EE ||
+        state == State:M || state == State:MM ||
+        state == State:IM || state == State:SM ||
+        state == State:M_IL0 || state == State:MM_IL0 ||
+        state == State:SM_IL0) {
+      return true;
+    } else {
+      return false;
+    }
+  }
+
+  // inclusive cache returns L1 entries only
+  Entry getCacheEntry(Addr addr), return_by_pointer="yes" {
+    Entry cache_entry := static_cast(Entry, "pointer", cache[addr]);
+    return cache_entry;
+  }
+
+  State getState(TBE tbe, Entry cache_entry, Addr addr) {
+    if(is_valid(tbe)) {
+      return tbe.TBEState;
+    } else if (is_valid(cache_entry)) {
+      return cache_entry.CacheState;
+    }
+    return State:I;
+  }
+
+  void setState(TBE tbe, Entry cache_entry, Addr addr, State state) {
+    // MUST CHANGE
+    if(is_valid(tbe)) {
+      tbe.TBEState := state;
+    }
+
+    if (is_valid(cache_entry)) {
+      cache_entry.CacheState := state;
+    }
+  }
+
+  AccessPermission getAccessPermission(Addr addr) {
+    TBE tbe := TBEs[addr];
+    if(is_valid(tbe)) {
+      DPRINTF(RubySlicc, "%s\n", L1Cache_State_to_permission(tbe.TBEState));
+      return L1Cache_State_to_permission(tbe.TBEState);
+    }
+
+    Entry cache_entry := getCacheEntry(addr);
+    if(is_valid(cache_entry)) {
+      DPRINTF(RubySlicc, "%s\n", L1Cache_State_to_permission(cache_entry.CacheState));
+      return L1Cache_State_to_permission(cache_entry.CacheState);
+    }
+
+    DPRINTF(RubySlicc, "%s\n", AccessPermission:NotPresent);
+    return AccessPermission:NotPresent;
+  }
+
+  void functionalRead(Addr addr, Packet *pkt) {
+    TBE tbe := TBEs[addr];
+    if(is_valid(tbe)) {
+      testAndRead(addr, tbe.DataBlk, pkt);
+    } else {
+      testAndRead(addr, getCacheEntry(addr).DataBlk, pkt);
+    }
+  }
+
+  int functionalWrite(Addr addr, Packet *pkt) {
+    int num_functional_writes := 0;
+
+    TBE tbe := TBEs[addr];
+    if(is_valid(tbe)) {
+      num_functional_writes := num_functional_writes +
+        testAndWrite(addr, tbe.DataBlk, pkt);
+      return num_functional_writes;
+    }
+
+    num_functional_writes := num_functional_writes +
+        testAndWrite(addr, getCacheEntry(addr).DataBlk, pkt);
+    return num_functional_writes;
+  }
+
+  void setAccessPermission(Entry cache_entry, Addr addr, State state) {
+    if (is_valid(cache_entry)) {
+      cache_entry.changePermission(L1Cache_State_to_permission(state));
+    }
+  }
+
+  Event mandatory_request_type_to_event(CoherenceClass type, Addr addr, Addr pc) {
+    if (type == CoherenceClass:GET_INSTR) {
+      return Event:Ifetch;
+    } else if (type == CoherenceClass:GETS_PREFETCHT1_MULTICAST) {
+      if (enable_in_network_filter) {
+        return Event:GetS_prefetcht1;
+      } else if (dynamicgrouptable.shared_pc_exist(pc)) {
+        if (dynamicgrouptable.need_profile(pc, mapAddressToRange(addr, MachineType:L2Cache, 
+          l2_select_low_bit, l2_select_num_bits, clusterID)) || 
+          dynamicgrouptable.is_leader(pc, mapAddressToRange(addr, MachineType:L2Cache, 
+          l2_select_low_bit, l2_select_num_bits, clusterID))) {
+          return Event:GetS_prefetcht1;
+        } else {
+          if (enable_allocate_for_dropped) {
+            return Event:GetS_prefetcht1_block;
+          } else {
+            return Event:GetS_prefetcht1_drop;
+          }
+        }
+      } else {
+        if (dynamicgrouptable.request_to_sharer_table(pc)) {
+          return Event:GetS_prefetcht1;
+        } else {
+          return Event:Load;
+        }
+      }
+    } else if(type == CoherenceClass:GETS_PREFETCHT1) {
+      return Event:GetS_prefetcht1;
+    } else if (type == CoherenceClass:GETS) {
+      if (dynamicgrouptable.is_enable_multicast()) {
+        if (enable_profile_all_requests) {
+          if (enable_in_network_filter) {
+            return Event:GetS_Multicast_Try;
+          } else if (dynamicgrouptable.shared_pc_exist(pc)) {
+            if (dynamicgrouptable.need_profile(pc, mapAddressToRange(addr, MachineType:L2Cache, 
+              l2_select_low_bit, l2_select_num_bits, clusterID)) || 
+              dynamicgrouptable.is_leader(pc, mapAddressToRange(addr, MachineType:L2Cache, 
+              l2_select_low_bit, l2_select_num_bits, clusterID))) {
+              return Event:GetS_Multicast_Try;
+            } else {
+              if (enable_allocate_for_dropped) {
+                return Event:GetS_Multicast_Try_block;
+              } else {
+                return Event:GetS_Multicast_Try_drop;
+              }
+            }
+          } else {
+            if (dynamicgrouptable.request_to_sharer_table(pc)) {
+              return Event:GetS_Multicast_Try;
+            } else {
+              return Event:Load;
+            }
+          }
+        } else {
+          return Event:Load;
+        }
+      } else {
+        if (is_in_waitlist(addr)) {
+          return Event:Demand_Wait; 
+        } else {
+          return Event:Load;
+        }
+      }
+    } else if ((type == CoherenceClass:GETX) ||
+               (type == CoherenceClass:UPGRADE)) {
+      return Event:Store;
+    } else if (type == CoherenceClass:NON_SILENT) {
+      return Event:L0_Nonsilent_Evict;
+    } else if (type == CoherenceClass:PUTX) {
+      return Event:WriteBack;
+    } else {
+      error("Invalid RequestType");
+    }
+  }
+
+  int getPendingAcks(TBE tbe) {
+    return tbe.pendingAcks;
+  }
+
+  bool inL0Cache(State state) {
+    if (state == State:S || state == State:E ||
+        state == State:M || state == State:SM ||
+        state == State:S_IL0 || state == State:E_IL0 ||
+        state == State:M_IL0 || state == State:SM_IL0) {
+        return true;
+    }
+
+    return false;
+  }
+
+  Event prefetch_request_type_to_event(RubyRequestType type, Addr address, Addr pc, bool is_request_withpc, bool is_request_writtern_pattern) {
+    if (type == RubyRequestType:LD) {
+      if (is_request_withpc && dynamicgrouptable.is_enable_multicast()) {
+        if (is_request_writtern_pattern) {
+          return Event:PF_Load;
+        } else if (enable_in_network_filter) {
+          return Event:PF_Load_MulticastTry;
+        } else {
+          if (dynamicgrouptable.shared_pc_exist(pc)) {
+            if (dynamicgrouptable.need_profile(pc, mapAddressToRange(address, MachineType:L2Cache, 
+              l2_select_low_bit, l2_select_num_bits, clusterID)) || 
+              dynamicgrouptable.is_leader(pc, mapAddressToRange(address, MachineType:L2Cache, 
+              l2_select_low_bit, l2_select_num_bits, clusterID))) {
+              return Event:PF_Load_MulticastTry;
+            } else {
+              return Event:PF_Load_Wait;
+            }
+          } else {
+            if (dynamicgrouptable.request_to_sharer_table(pc)) {
+              return Event:PF_Load_MulticastTry;
+            } else {
+              return Event:PF_Load;
+            }
+          }
+        }
+      } else {
+        return Event:PF_Load;
+      }
+    } else if (type == RubyRequestType:IFETCH) {
+      error ("Never Inst Prefetch at L2.");
+    } else if ((type == RubyRequestType:ST) ||
+               (type == RubyRequestType:ATOMIC)) {
+      // So far let's only handle load.
+      return Event:PF_Load;
+    } else {
+      error("Invalid RubyRequestType");
+    }
+  }
+
+  out_port(requestNetwork_out, RequestMsg, requestToL2);
+  out_port(responseNetwork_out, ResponseMsg, responseToL2);
+  out_port(unblockNetwork_out, ResponseMsg, unblockToL2);
+  out_port(bufferToL0_out, CoherenceMsg, bufferToL0);
+  out_port(prefetchQueue_out, RubyRequest, prefetchQueue);
+
+  // Response From the L2 Cache to this L1 cache
+  in_port(responseNetwork_in, ResponseMsg, responseFromL2, rank = 3) {
+    if (responseNetwork_in.isReady(clockEdge())) {
+      peek(responseNetwork_in, ResponseMsg) {
+        assert(in_msg.Destination.isElement(machineID));
+
+        Entry cache_entry := getCacheEntry(in_msg.addr);
+        TBE tbe := TBEs[in_msg.addr];
+
+        if (in_msg.Type == CoherenceResponseType:CONFIG_REQ) {
+          assert(dynamicgrouptable.shared_pc_exist(in_msg.pc));
+          if (in_msg.is_single_config) {
+            trigger(Event:Config_Single, in_msg.addr,
+              cache_entry, tbe);
+          } else {
+            if (in_msg.share_core_valid.isEmpty()) {
+              trigger(Event:Config_Req_Evict_VND, in_msg.addr,
+                cache_entry, tbe);
+            } else {
+              trigger(Event:Config_Req_Allo_VND, in_msg.addr,
+                cache_entry, tbe);
+            }
+          }
+        } else if (in_msg.Type == CoherenceResponseType:CONFIG_INV) {
+          trigger(Event:Config_Req_Inv_VND, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:DATA_EXCLUSIVE) {
+          if (cache_entry.IsPrefetcht1()){
+            trigger(Event:Data_Exclusive_prefetcht1, in_msg.addr, cache_entry, tbe);
+          } else {
+            trigger(Event:Data_Exclusive, in_msg.addr, cache_entry, tbe);
+          }
+        } else if(in_msg.Type == CoherenceResponseType:DATA) {
+          if ((getState(tbe, cache_entry, in_msg.addr) == State:IS ||
+               getState(tbe, cache_entry, in_msg.addr) == State:IS_I ||
+               getState(tbe, cache_entry, in_msg.addr) == State:PF_ISS ||
+               getState(tbe, cache_entry, in_msg.addr) == State:PF_ISS_I) &&
+              machineIDToMachineType(in_msg.Sender) == MachineType:L1Cache) {
+
+                if (cache_entry.IsPrefetcht1()){
+                  trigger(Event:DataS_fromL1_prefetcht1, in_msg.addr, cache_entry, tbe);
+                } else {
+                  trigger(Event:DataS_fromL1, in_msg.addr, cache_entry, tbe);
+                }
+          } else if ((getState(tbe, cache_entry, in_msg.addr) == State:IS) && cache_entry.request_sent && (!in_msg.DemandDests.isElement(machineID)) && in_msg.is_prepushdata) {
+            // dynamicgrouptable.increase_total_multicast();
+            ++cache.prepushes_received;
+            ++cache.total_prepushes_received;
+            ++cache.redundant_prepushes_received;
+            ++cache.total_redundant_prepushes_received;
+            ++cache.total_isprepush_redundant_prepushes_received;
+            DPRINTF(RubyDPM, "DPM: Multicast Redundancy Drop: Addr: %#x State: %s Message: %s\n",
+              in_msg.addr, getState(tbe, cache_entry, in_msg.addr), in_msg);
+            trigger(Event:Prepush_Redundancy_Drop, in_msg.addr, cache_entry, tbe);
+          } else if ((getState(tbe, cache_entry, in_msg.addr) == State:SM) || ((getState(tbe, cache_entry, in_msg.addr) == State:IM) && in_msg.is_prepushdata)) {
+            if (in_msg.is_prepushdata){
+              // dynamicgrouptable.increase_total_multicast();
+              ++cache.prepushes_received;
+              ++cache.total_prepushes_received;
+              ++cache.redundant_prepushes_received;
+              ++cache.total_redundant_prepushes_received;
+              ++cache.total_isprepush_redundant_prepushes_received;
+              DPRINTF(RubyDPM, "DPM: Multicast Redundancy Drop: Addr: %#x State: %s Message: %s\n",
+                in_msg.addr, getState(tbe, cache_entry, in_msg.addr), in_msg);
+              trigger(Event:Prepush_Redundancy_Drop, in_msg.addr, cache_entry, tbe);
+            } else {
+              ++cache.demandresponse_received;
+              ++cache.total_demandresponse_received;
+              ++cache.redundant_demandresponse_received;
+              ++cache.total_redundant_demandresponse_received;
+              DPRINTF(RubyDPM, "DPM: Demand Redundancy Drop: Addr: %#x State: %s Message: %s\n",
+                in_msg.addr, getState(tbe, cache_entry, in_msg.addr), in_msg);
+              trigger(Event:Demand_Redundancy_Drop, in_msg.addr, cache_entry, tbe);
+            }
+          } else if (is_invalid(tbe)) { // no outstanding transactions
+            // must be prepush
+            if (is_valid(cache_entry)) {
+
+              if (in_msg.is_prepushdata){
+                // dynamicgrouptable.increase_total_multicast();
+                ++cache.prepushes_received;
+                ++cache.total_prepushes_received;
+                ++cache.redundant_prepushes_received;
+                ++cache.total_redundant_prepushes_received;
+                ++cache.total_isprepush_redundant_prepushes_received;
+                DPRINTF(RubyDPM, "DPM: Multicast Redundancy Drop: Addr: %#x State: %s Message: %s\n",
+                  in_msg.addr, getState(tbe, cache_entry, in_msg.addr), in_msg);
+                trigger(Event:Prepush_Redundancy_Drop, in_msg.addr, cache_entry, tbe);
+              } else {
+                ++cache.demandresponse_received;
+                ++cache.total_demandresponse_received;
+                ++cache.redundant_demandresponse_received;
+                ++cache.total_redundant_demandresponse_received;
+                DPRINTF(RubyDPM, "DPM: Demand Redundancy Drop: Addr: %#x State: %s Message: %s\n",
+                  in_msg.addr, getState(tbe, cache_entry, in_msg.addr), in_msg);
+                trigger(Event:Demand_Redundancy_Drop, in_msg.addr, cache_entry, tbe);
+              }
+            } else {
+              // should be in I state
+              if (cache.cacheAvail(in_msg.addr)) {
+                if ((getState(tbe, cache_entry, in_msg.addr) == State:I) &&
+                    machineIDToMachineType(in_msg.Sender) == MachineType:L1Cache) {
+                  trigger(Event:DataS_fromL1_StateI, in_msg.addr, cache_entry, tbe);
+                } else {
+                  // L1 doesn't have the line, but we have space for it
+                  DPRINTF(RubyPrepush, "Prepush: Addr: %#x State: %s Message: %s\n",
+                          in_msg.addr, getState(tbe, cache_entry, in_msg.addr), in_msg);
+                  ++cache.prepushes_received;
+                  ++cache.total_prepushes_received;
+                  // dynamicgrouptable.increase_total_multicast();
+                  ++cache.early_prepushes_received;
+                  ++cache.total_early_prepushes_received;
+                  trigger(Event:Install_Prepush_Data, in_msg.addr, cache_entry, tbe);
+                }
+              } else {
+                  // No room in the L1, so we need to make room in the L1
+                  // Addr victim := cache.cacheProbeForPrepush(in_msg.addr);
+                  Addr victim := cache.cacheProbeForPrepush(in_msg.addr);
+                  Entry victim_entry := getCacheEntry(victim);
+                  TBE victim_tbe := TBEs[victim];
+
+                  assert(is_valid(victim_entry));
+                  // need TBE for eviction states: E, EE, M, MM, IM, SM, M_IL0, MM_IL0, SM_IL0
+                  if (needTBE(victim_entry.CacheState) == false ||
+                      (TBEs.areNSlotsAvailable(1, clockEdge()) &&
+                       requestNetwork_out.areNSlotsAvailable(1, clockEdge()))) {
+
+                    // If the victim is waiting for response, drop prepush
+                    if (inL0Cache(victim_entry.CacheState)) {
+                      // Drop in SM_IL0
+                      trigger(Event:L0_Invalidate_Prepush,
+                              victim, victim_entry, victim_tbe);
+                    } else {
+                      // Drop in IS, IM, SM, IS_I
+                      // (SM_IL0 is handled in the previous if block, and the
+                      // SINK_WB_ACK should be in TBE)
+                      trigger(Event:L1_Replacement_Prepush,
+                              victim, victim_entry, victim_tbe);
+                    }
+                  } else {
+                    // Need TBE but no transaction buffers or messaeg buffers
+                    // - EE, MM, M, E, M_IL0, E_IL0, MM_IL0
+                    trigger(Event:Prepush_Deadlock_Drop,
+                            victim, victim_entry, victim_tbe);
+                  }
+              }
+            }
+          } else if (in_msg.Prepush && in_msg.PrepushRequestor != machineID) {
+            DPRINTF(RubyPrepush, "Prepush for demand: Addr: %#x State: %s Message: %s\n",
+                    in_msg.addr, getState(tbe, cache_entry, in_msg.addr), in_msg);
+            ++cache.prepushes_received;
+            ++cache.total_prepushes_received;
+            // dynamicgrouptable.increase_total_multicast();
+            ++cache.prepushes_for_demand_received;
+            ++cache.total_prepushes_for_demand_received;
+            if (is_valid(cache_entry)) {
+              if (cache_entry.IsPrefetcht1()){
+                trigger(Event:Data_Prepush_prefetcht1, in_msg.addr, cache_entry, tbe);
+              } else {
+                // if (cache_entry.timeout_wait) {
+                if (cache_entry.timeout_wait && (!in_msg.TimeoutDests.isElement(machineID))) {
+                  // dynamicgrouptable.increase_total_multicast();
+                  ++cache.redundant_prepushes_received;
+                  ++cache.total_redundant_prepushes_received;
+                  ++cache.total_isprepush_redundant_prepushes_received;
+                  DPRINTF(RubyDPM, "DPM: Multicast Redundancy Drop: Addr: %#x State: %s Message: %s\n",
+                    in_msg.addr, getState(tbe, cache_entry, in_msg.addr), in_msg);
+                  trigger(Event:Prepush_Redundancy_Drop, in_msg.addr, cache_entry, tbe);
+                } else {
+                  trigger(Event:Data_Prepush, in_msg.addr, cache_entry, tbe);
+                }
+              }
+            } else {
+              // if (cache_entry.timeout_wait) {
+              // if (!in_msg.TimeoutDests.isElement(machineID)) {
+              //   dynamicgrouptable.increase_total_multicast();
+              //   ++cache.redundant_prepushes_received;
+              //   ++cache.total_redundant_prepushes_received;
+              //   ++cache.total_isprepush_redundant_prepushes_received;
+              //   DPRINTF(RubyDPM, "DPM: Multicast Redundancy Drop: Addr: %#x State: %s Message: %s\n",
+              //     in_msg.addr, getState(tbe, cache_entry, in_msg.addr), in_msg);
+              //   trigger(Event:Prepush_Redundancy_Drop, in_msg.addr, cache_entry, tbe);
+              // } else {
+                trigger(Event:Data_Prepush, in_msg.addr, cache_entry, tbe);
+              // }
+            }
+          } else if ( (getPendingAcks(tbe) - in_msg.AckCount) == 0 ) {
+            if (getState(tbe, cache_entry, in_msg.addr) == State:IS ||
+                getState(tbe, cache_entry, in_msg.addr) == State:IS_I ||
+                getState(tbe, cache_entry, in_msg.addr) == State:PF_ISS ||
+                getState(tbe, cache_entry, in_msg.addr) == State:PF_ISS_I) {
+              ++cache.demand_responses;
+              ++cache.total_demand_responses;
+            }
+            if (cache_entry.IsPrefetcht1()){
+              trigger(Event:Data_all_Acks_prefetcht1, in_msg.addr, cache_entry, tbe);
+            } else {
+              trigger(Event:Data_all_Acks, in_msg.addr, cache_entry, tbe);
+            }
+          } else {
+            assert(in_msg.Prepush == false);
+            trigger(Event:Data, in_msg.addr, cache_entry, tbe);
+          }
+        } else if (in_msg.Type == CoherenceResponseType:ACK) {
+          if ( (getPendingAcks(tbe) - in_msg.AckCount) == 0 ) {
+            trigger(Event:Ack_all, in_msg.addr, cache_entry, tbe);
+          } else {
+            trigger(Event:Ack, in_msg.addr, cache_entry, tbe);
+          }
+        } else if (in_msg.Type == CoherenceResponseType:WB_ACK) {
+          trigger(Event:WB_Ack, in_msg.addr, cache_entry, tbe);
+        } else {
+          error("Invalid L1 response type");
+        }
+      }
+    }
+  }
+
+  // Request to this L1 cache from the shared L2
+  in_port(requestNetwork_in, RequestMsg, requestFromL2, rank = 2) {
+    if(requestNetwork_in.isReady(clockEdge())) {
+      peek(requestNetwork_in, RequestMsg) {
+        assert(in_msg.Destination.isElement(machineID));
+        Entry cache_entry := getCacheEntry(in_msg.addr);
+        TBE tbe := TBEs[in_msg.addr];
+
+        if (in_msg.Type == CoherenceRequestType:CONFIG_REQ) {
+          assert(dynamicgrouptable.shared_pc_exist(in_msg.pc));
+          if (in_msg.is_single_config) {
+            trigger(Event:Config_Single, in_msg.addr,
+              cache_entry, tbe);
+          } else {
+            if (in_msg.share_core_valid.isEmpty()) {
+              trigger(Event:Config_Req_Evict_VNR, in_msg.addr,
+                cache_entry, tbe);
+            } else {
+              trigger(Event:Config_Req_Allo_VNR, in_msg.addr,
+                cache_entry, tbe);
+            }
+          }
+        } else if (in_msg.Type == CoherenceRequestType:CONFIG_INV) {
+          trigger(Event:Config_Req_Inv_VNR, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceRequestType:INV) {
+            if (is_valid(cache_entry) && inL0Cache(cache_entry.CacheState)) {
+                trigger(Event:L0_Invalidate_Else, in_msg.addr,
+                        cache_entry, tbe);
+            }  else {
+                trigger(Event:Inv, in_msg.addr, cache_entry, tbe);
+            }
+        } else if (in_msg.Type == CoherenceRequestType:GETX ||
+                   in_msg.Type == CoherenceRequestType:UPGRADE) {
+            if (is_valid(cache_entry) && inL0Cache(cache_entry.CacheState)) {
+                trigger(Event:L0_Invalidate_Else, in_msg.addr,
+                        cache_entry, tbe);
+            } else {
+                trigger(Event:Fwd_GETX, in_msg.addr, cache_entry, tbe);
+            }
+        } else if (in_msg.Type == CoherenceRequestType:GETS) {
+            if (is_valid(cache_entry) && inL0Cache(cache_entry.CacheState)) {
+                trigger(Event:L0_Invalidate_Else, in_msg.addr,
+                        cache_entry, tbe);
+            } else {
+                trigger(Event:Fwd_GETS, in_msg.addr, cache_entry, tbe);
+            }
+        } else if (in_msg.Type == CoherenceRequestType:GET_INSTR) {
+            if (is_valid(cache_entry) && inL0Cache(cache_entry.CacheState)) {
+                trigger(Event:L0_Invalidate_Else, in_msg.addr,
+                        cache_entry, tbe);
+            } else {
+                trigger(Event:Fwd_GET_INSTR, in_msg.addr, cache_entry, tbe);
+            }
+        } else {
+          DPRINTF(RubySlicc, "Invalid forwarded request: %s\n", in_msg);
+          error("Invalid forwarded request type");
+        }
+      }
+    }
+  }
+
+  // Prefetch queue between the controller and the prefetcher.
+  in_port(prefetchQueue_in, RubyRequest, prefetchQueue, desc="...", rank = 1) {
+    if (prefetchQueue_in.isReady(clockEdge())) {
+      peek(prefetchQueue_in, RubyRequest) {
+        Addr lineAddr := in_msg.LineAddress;
+        Entry cache_entry := getCacheEntry(lineAddr);
+        TBE tbe := TBEs[lineAddr];
+        if (is_valid(cache_entry)) {
+          // The block to be prefetched is already cached.
+          trigger(prefetch_request_type_to_event(in_msg.Type, lineAddr, in_msg.pc, in_msg.is_request_withpc, in_msg.is_request_writtern_pattern),
+                  lineAddr, cache_entry, tbe);
+        }
+        // Miss.
+        if (cache.cacheAvail(lineAddr)) {
+          // We have space for it.
+          trigger(prefetch_request_type_to_event(in_msg.Type, lineAddr, in_msg.pc, in_msg.is_request_withpc, in_msg.is_request_writtern_pattern),
+                  lineAddr, cache_entry, tbe);
+        } else {
+          // Find a victim.
+          Addr victimAddr := cache.cacheProbe(lineAddr);
+          // Addr victimAddr := cache.cacheProbe_distanceAware(lineAddr, machineID, l2_select_low_bit, l2_select_num_bits);
+          Entry victimEntry := getCacheEntry(victimAddr);
+          TBE victimTBE := TBEs[victimAddr];
+          if (is_valid(victimEntry) && inL0Cache(victimEntry.CacheState)) {
+            trigger(Event:PF_L0_Invalidate_Own,
+                    victimAddr, victimEntry, victimTBE);
+          } else {
+            trigger(Event:PF_L1_Replacement,
+                    victimAddr, victimEntry, victimTBE);
+          }
+        }
+      }
+    }
+  }
+
+  // Requests to this L1 cache from the L0 cache.
+  in_port(messageBufferFromL0_in, CoherenceMsg, bufferFromL0, rank = 0) {
+    if (!messageBufferFromL0_in.isReady(clockEdge())) { // no wait config ack
+      Entry cache_entry := getCacheEntry(gettimeout_waitlist_addr());
+      TBE tbe := TBEs[gettimeout_waitlist_addr()];
+      if (check_timeout_hpm(curCycle())){
+        trigger(Event:Timeout, gettimeout_waitlist_addr(), cache_entry, tbe);
+      } else if(check_host_switch_demand_req()){
+        trigger(Event:SwitchHost_Request, switchhost_waitlist_addr(), getCacheEntry(switchhost_waitlist_addr()), TBEs[switchhost_waitlist_addr()]);
+      }
+    } else {
+      peek(messageBufferFromL0_in, CoherenceMsg) {
+        Entry cache_entry := getCacheEntry(in_msg.addr);
+        TBE tbe := TBEs[in_msg.addr];
+
+        Entry cache_entry_timeout := getCacheEntry(gettimeout_waitlist_addr());
+        TBE tbe_timeout := TBEs[gettimeout_waitlist_addr()];
+        if (check_timeout_hpm(curCycle())){
+          trigger(Event:Timeout, gettimeout_waitlist_addr(), cache_entry_timeout, tbe_timeout);
+        } else if(check_host_switch_demand_req()){
+          trigger(Event:SwitchHost_Request, switchhost_waitlist_addr(), getCacheEntry(switchhost_waitlist_addr()), TBEs[switchhost_waitlist_addr()]);
+        } else if(in_msg.Class == CoherenceClass:INV_DATA) {
+          trigger(Event:L0_DataAck, in_msg.addr, cache_entry, tbe);
+        }  else if (in_msg.Class == CoherenceClass:INV_NEWVICTIM_DATA) {
+          trigger(Event:L0_NewVictimDataNak, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Class == CoherenceClass:NAK) {
+          trigger(Event:L0_DataNak, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Class == CoherenceClass:PUTX_COPY) {
+          trigger(Event:L0_DataCopy, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Class == CoherenceClass:INV_ACK) {
+          trigger(Event:L0_Ack, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Class == CoherenceClass:INV_NAK) {
+          trigger(Event:L0_Nak, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Class == CoherenceClass:INV_NEW_VICTIM) {
+          trigger(Event:L0_New_Victim, in_msg.addr, cache_entry, tbe);
+        } else {
+            if (is_valid(cache_entry)) {
+                trigger(mandatory_request_type_to_event(in_msg.Class, in_msg.addr, in_msg.pc),
+                        in_msg.addr, cache_entry, tbe);
+            } else {
+                if (cache.cacheAvail(in_msg.addr)) {
+                    // L1 does't have the line, but we have space for it
+                    // in the L1 let's see if the L2 has it
+                    trigger(mandatory_request_type_to_event(in_msg.Class, in_msg.addr, in_msg.pc),
+                            in_msg.addr, cache_entry, tbe);
+                } else {
+                    // No room in the L1, so we need to make room in the L1
+                    Addr victim := cache.cacheProbe(in_msg.addr);
+                    Entry victim_entry := getCacheEntry(victim);
+                    TBE victim_tbe := TBEs[victim];
+
+                    if (is_valid(victim_entry) && inL0Cache(victim_entry.CacheState)) {
+                        trigger(Event:L0_Invalidate_Own,
+                                victim, victim_entry, victim_tbe);
+                    }  else {
+                        trigger(Event:L1_Replacement,
+                                victim, victim_entry, victim_tbe);
+                    }
+                }
+            }
+        }
+      }
+    }
+  }
+
+  // // Prefetch queue between the controller and the prefetcher.
+  // in_port(prefetchQueue_in, RubyRequest, prefetchQueue, desc="...", rank = 1) {
+  //   if (prefetchQueue_in.isReady(clockEdge())) {
+  //     peek(prefetchQueue_in, RubyRequest) {
+  //       Addr lineAddr := in_msg.LineAddress;
+  //       Entry cache_entry := getCacheEntry(lineAddr);
+  //       TBE tbe := TBEs[lineAddr];
+  //       if (is_valid(cache_entry)) {
+  //         // The block to be prefetched is already cached.
+  //         trigger(prefetch_request_type_to_event(in_msg.Type, lineAddr, in_msg.pc, in_msg.is_request_withpc),
+  //                 lineAddr, cache_entry, tbe);
+  //       }
+  //       // Miss.
+  //       if (cache.cacheAvail(lineAddr)) {
+  //         // We have space for it.
+  //         trigger(prefetch_request_type_to_event(in_msg.Type, lineAddr, in_msg.pc, in_msg.is_request_withpc),
+  //                 lineAddr, cache_entry, tbe);
+  //       } else {
+  //         // Find a victim.
+  //         Addr victimAddr := cache.cacheProbe(lineAddr);
+  //         Entry victimEntry := getCacheEntry(victimAddr);
+  //         TBE victimTBE := TBEs[victimAddr];
+  //         if (is_valid(victimEntry) && inL0Cache(victimEntry.CacheState)) {
+  //           trigger(Event:PF_L0_Invalidate_Own,
+  //                   victimAddr, victimEntry, victimTBE);
+  //         } else {
+  //           trigger(Event:PF_L1_Replacement,
+  //                   victimAddr, victimEntry, victimTBE);
+  //         }
+  //       }
+  //     }
+  //   }
+  // }
+
+  void enqueueAbandonRequest(Addr address, Addr hashed_pc) {
+    enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
+      out_msg.addr := address;
+      out_msg.pc := hashed_pc;
+      out_msg.Type := CoherenceRequestType:ABANDON_REQ;
+      out_msg.Requestor := machineID;
+      out_msg.Destination.broadcast(MachineType:L2Cache);
+      out_msg.MessageSize := MessageSizeType:Control;
+    }
+  }
+
+  void enqueueWritternRequest(Addr address, Addr hashed_pc) {
+    enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
+      out_msg.addr := address;
+      out_msg.pc := hashed_pc;
+      out_msg.Type := CoherenceRequestType:WRITTERN_REQ;
+      out_msg.Requestor := machineID;
+      out_msg.Destination.broadcast(MachineType:L2Cache);
+      out_msg.MessageSize := MessageSizeType:Control;
+    }
+  }
+
+  void enqueuePrefetch(Addr address, RubyRequestType type) {
+    enqueue(prefetchQueue_out, RubyRequest, 1) {
+      out_msg.LineAddress := address;
+      out_msg.Type := type;
+      out_msg.Prefetch := PrefetchBit:Yes;
+      out_msg.AccessMode := RubyAccessMode:Supervisor;
+      out_msg.is_request_withpc := false;
+      out_msg.is_request_writtern_pattern := false;
+    }
+  }
+
+  void enqueuePrefetchwithPC(Addr address, Addr pc, bool is_written_pattern, RubyRequestType type) {
+    enqueue(prefetchQueue_out, RubyRequest, 1) {
+      out_msg.LineAddress := address;
+      out_msg.Type := type;
+      out_msg.pc := pc;
+      out_msg.Prefetch := PrefetchBit:Yes;
+      out_msg.AccessMode := RubyAccessMode:Supervisor;
+      out_msg.is_request_withpc := true;
+      out_msg.is_request_writtern_pattern := is_written_pattern;
+    }
+  }
+
+  // void enqueuePrefetchwithPC(Addr address, Addr pc, RubyRequestType type) {
+  //   if (enable_in_network_filter) {
+  //     enqueue(prefetchQueue_out, RubyRequest, 1) {
+  //       out_msg.LineAddress := address;
+  //       out_msg.Type := type;
+  //       out_msg.pc := pc;
+  //       out_msg.Prefetch := PrefetchBit:Yes;
+  //       out_msg.AccessMode := RubyAccessMode:Supervisor;
+  //       out_msg.is_request_withpc := true;
+  //     }
+  //   } else {
+  //     if (dynamicgrouptable.shared_pc_exist(pc)) {
+  //       if (dynamicgrouptable.need_profile(pc, mapAddressToRange(address, MachineType:L2Cache, 
+  //         l2_select_low_bit, l2_select_num_bits, clusterID)) || 
+  //         dynamicgrouptable.is_leader(pc, mapAddressToRange(address, MachineType:L2Cache, 
+  //         l2_select_low_bit, l2_select_num_bits, clusterID))) {
+  //         enqueue(prefetchQueue_out, RubyRequest, 1) {
+  //           out_msg.LineAddress := address;
+  //           out_msg.Type := type;
+  //           out_msg.pc := pc;
+  //           out_msg.Prefetch := PrefetchBit:Yes;
+  //           out_msg.AccessMode := RubyAccessMode:Supervisor;
+  //           out_msg.is_request_withpc := true;
+  //         }
+  //       }
+  //     } else {
+  //       if (dynamicgrouptable.request_to_sharer_table(pc)) {
+  //         enqueue(prefetchQueue_out, RubyRequest, 1) {
+  //           out_msg.LineAddress := address;
+  //           out_msg.Type := type;
+  //           out_msg.pc := pc;
+  //           out_msg.Prefetch := PrefetchBit:Yes;
+  //           out_msg.AccessMode := RubyAccessMode:Supervisor;
+  //           out_msg.is_request_withpc := true;
+  //         }
+  //       } else {
+  //         enqueue(prefetchQueue_out, RubyRequest, 1) {
+  //           out_msg.LineAddress := address;
+  //           out_msg.Type := type;
+  //           out_msg.Prefetch := PrefetchBit:Yes;
+  //           out_msg.AccessMode := RubyAccessMode:Supervisor;
+  //           out_msg.is_request_withpc := false;
+  //         }
+  //       }
+  //     }
+  //   }
+  // }
+
+  // ACTIONS
+  action(ai_issueGETINSTR, "ai", desc="Issue GET_INSTR") {
+    peek(messageBufferFromL0_in, CoherenceMsg) {
+      enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.vaddr := in_msg.vaddr;
+        out_msg.Type := CoherenceRequestType:GET_INSTR;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, clusterID));
+        DPRINTF(RubySlicc, "address: %#x, destination: %s\n",
+                address, out_msg.Destination);
+        out_msg.MessageSize := MessageSizeType:Control;
+        out_msg.AccessMode := in_msg.AccessMode;
+        out_msg.Prefetch := in_msg.Prefetch;
+        out_msg.pc := in_msg.pc;
+      }
+    }
+  }
+
+  action(a_issueGETS, "a", desc="Issue GETS") {
+    peek(messageBufferFromL0_in, CoherenceMsg) {
+      enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.vaddr := in_msg.vaddr;
+        out_msg.Type := CoherenceRequestType:GETS;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.clear();
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, clusterID));
+        DPRINTF(RubySlicc, "address: %#x, destination: %s\n",
+                address, out_msg.Destination);
+        out_msg.MessageSize := MessageSizeType:Control;
+        out_msg.AccessMode := in_msg.AccessMode;
+        out_msg.Prefetch := in_msg.Prefetch;
+
+        // if (enable_Load_with_pattern) {
+        if (enable_Load_with_pattern && dynamicgrouptable.is_enable_multicast()) {
+          out_msg.is_demand_gets := true;
+          out_msg.is_hwprefetch_gets := false;
+          if (prefetcher.has_activate_pattern(in_msg.pc)) {
+            out_msg.pc := prefetcher.get_hashed_pc(in_msg.pc);
+            if (enable_in_network_filter) {
+              out_msg.is_profile := true;
+            } else {
+              if (dynamicgrouptable.is_leader(prefetcher.get_hashed_pc(in_msg.pc), mapAddressToRange(address, MachineType:L2Cache,
+                l2_select_low_bit, l2_select_num_bits, clusterID))) {
+                out_msg.is_leader := true;
+                DPRINTF(RubyDPM, "Enqueue activate demand request address: 0x%x, pc: 0x%x\n",
+                  address, prefetcher.get_hashed_pc(in_msg.pc));
+              } else {
+                out_msg.is_leader := false;
+              }
+              if (dynamicgrouptable.need_profile(prefetcher.get_hashed_pc(in_msg.pc), mapAddressToRange(address, MachineType:L2Cache,
+                l2_select_low_bit, l2_select_num_bits, clusterID))) {
+                out_msg.is_profile := true;
+              } else {
+                out_msg.is_profile := false;
+              }
+            }
+          } else {
+            out_msg.pc := in_msg.pc;
+            out_msg.is_leader := false;
+            out_msg.is_profile := false;
+          }
+        } else {
+          out_msg.pc := in_msg.pc;
+          out_msg.is_leader := false;
+          out_msg.is_profile := false;
+        }
+
+      }
+      cache_entry.request_sent := true;
+    }
+  }
+
+  action(b_issueGETX, "b", desc="Issue GETX") {
+    peek(messageBufferFromL0_in, CoherenceMsg) {
+      enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.vaddr := in_msg.vaddr;
+        out_msg.Type := CoherenceRequestType:GETX;
+        out_msg.Requestor := machineID;
+        DPRINTF(RubySlicc, "%s\n", machineID);
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, clusterID));
+        DPRINTF(RubySlicc, "address: %#x, destination: %s\n",
+                address, out_msg.Destination);
+        out_msg.MessageSize := MessageSizeType:Control;
+        out_msg.AccessMode := in_msg.AccessMode;
+        out_msg.Prefetch := in_msg.Prefetch;
+      }
+    }
+  }
+
+  action(c_issueUPGRADE, "c", desc="Issue GETX") {
+    peek(messageBufferFromL0_in, CoherenceMsg) {
+      enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.vaddr := in_msg.vaddr;
+        out_msg.Type := CoherenceRequestType:UPGRADE;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, clusterID));
+        DPRINTF(RubySlicc, "address: %#x, destination: %s\n",
+                address, out_msg.Destination);
+        out_msg.MessageSize := MessageSizeType:Control;
+        out_msg.AccessMode := in_msg.AccessMode;
+        out_msg.Prefetch := in_msg.Prefetch;
+      }
+    }
+  }
+
+  action(d_sendDataToRequestor, "d", desc="send data to requestor") {
+    peek(requestNetwork_in, RequestMsg) {
+      enqueue(responseNetwork_out, ResponseMsg, l1_response_latency) {
+        assert(is_valid(cache_entry));
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:DATA;
+        out_msg.DataBlk := cache_entry.DataBlk;
+        out_msg.Dirty := cache_entry.Dirty;
+        out_msg.Sender := machineID;
+        out_msg.Destination.add(in_msg.Requestor);
+        out_msg.MessageSize := MessageSizeType:Response_Data;
+      }
+    }
+  }
+
+  action(d2_sendDataToL2, "d2", desc="send data to the L2 cache because of M downgrade") {
+    enqueue(responseNetwork_out, ResponseMsg, l1_response_latency) {
+      assert(is_valid(cache_entry));
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:DATA;
+      out_msg.DataBlk := cache_entry.DataBlk;
+      out_msg.Dirty := cache_entry.Dirty;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, clusterID));
+      out_msg.MessageSize := MessageSizeType:Response_Data;
+    }
+  }
+
+  action(dt_sendDataToRequestor_fromTBE, "dt", desc="send data to requestor") {
+    peek(requestNetwork_in, RequestMsg) {
+      enqueue(responseNetwork_out, ResponseMsg, l1_response_latency) {
+        assert(is_valid(tbe));
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:DATA;
+        out_msg.DataBlk := tbe.DataBlk;
+        out_msg.Dirty := tbe.Dirty;
+        out_msg.Sender := machineID;
+        out_msg.Destination.add(in_msg.Requestor);
+        out_msg.MessageSize := MessageSizeType:Response_Data;
+      }
+    }
+  }
+
+  action(d2t_sendDataToL2_fromTBE, "d2t", desc="send data to the L2 cache") {
+    enqueue(responseNetwork_out, ResponseMsg, l1_response_latency) {
+      assert(is_valid(tbe));
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:DATA;
+      out_msg.DataBlk := tbe.DataBlk;
+      out_msg.Dirty := tbe.Dirty;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, clusterID));
+      out_msg.MessageSize := MessageSizeType:Response_Data;
+    }
+  }
+
+  action(e_sendAckToRequestor, "e", desc="send invalidate ack to requestor (could be L2 or L1)") {
+    peek(requestNetwork_in, RequestMsg) {
+      enqueue(responseNetwork_out, ResponseMsg, l1_response_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:ACK;
+        out_msg.Sender := machineID;
+        out_msg.Destination.add(in_msg.Requestor);
+        out_msg.MessageSize := MessageSizeType:Response_Control;
+      }
+    }
+  }
+
+  action(f_sendDataToL2, "f", desc="send data to the L2 cache") {
+    enqueue(responseNetwork_out, ResponseMsg, l1_response_latency) {
+      assert(is_valid(cache_entry));
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:DATA;
+      out_msg.DataBlk := cache_entry.DataBlk;
+      out_msg.Dirty := cache_entry.Dirty;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, clusterID));
+      out_msg.MessageSize := MessageSizeType:Writeback_Data;
+    }
+  }
+
+  action(ft_sendDataToL2_fromTBE, "ft", desc="send data to the L2 cache") {
+    enqueue(responseNetwork_out, ResponseMsg, l1_response_latency) {
+      assert(is_valid(tbe));
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:DATA;
+      out_msg.DataBlk := tbe.DataBlk;
+      out_msg.Dirty := tbe.Dirty;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, clusterID));
+      out_msg.MessageSize := MessageSizeType:Writeback_Data;
+    }
+  }
+
+  action(fi_sendInvAck, "fi", desc="send data to the L2 cache") {
+    peek(requestNetwork_in, RequestMsg) {
+      enqueue(responseNetwork_out, ResponseMsg, l1_response_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:ACK;
+        out_msg.Sender := machineID;
+        out_msg.Destination.add(in_msg.Requestor);
+        out_msg.MessageSize := MessageSizeType:Response_Control;
+        out_msg.AckCount := 1;
+      }
+    }
+  }
+
+  action(forward_eviction_to_L0_own, "\cc", desc="sends (own) eviction information to the processor") {
+      enqueue(bufferToL0_out, CoherenceMsg, l1_request_latency) {
+          out_msg.addr := address;
+          out_msg.Class := CoherenceClass:INV_OWN;
+          out_msg.Sender := machineID;
+          out_msg.Dest := createMachineID(MachineType:L0Cache, version);
+          out_msg.MessageSize := MessageSizeType:Control;
+      }
+  }
+
+  action(forward_prepush_eviction_to_L0_own, "\cpc", desc="sends prepush (own) eviction information to the processor") {
+    // if (enable_select_newvictim == 1) {
+    //     enqueue(bufferToL0_out, CoherenceMsg, l1_request_latency) {
+    //         out_msg.addr := address;
+    //         out_msg.Class := CoherenceClass:INV_PREPUSH_OWN;
+    //         out_msg.Sender := machineID;
+    //         out_msg.Dest := createMachineID(MachineType:L0Cache, version);
+    //         out_msg.MessageSize := MessageSizeType:Control;
+    //     }
+    // } else {
+      enqueue(bufferToL0_out, CoherenceMsg, l1_request_latency) {
+          out_msg.addr := address;
+          out_msg.Class := CoherenceClass:INV_OWN;
+          out_msg.Sender := machineID;
+          out_msg.Dest := createMachineID(MachineType:L0Cache, version);
+          out_msg.MessageSize := MessageSizeType:Control;
+      }
+    // }
+  }
+
+  action(forward_eviction_to_L0_else, "\cce", desc="sends (else) eviction information to the processor") {
+      enqueue(bufferToL0_out, CoherenceMsg, l1_request_latency) {
+          out_msg.addr := address;
+          out_msg.Class := CoherenceClass:INV_ELSE;
+          out_msg.Sender := machineID;
+          out_msg.Dest := createMachineID(MachineType:L0Cache, version);
+          out_msg.MessageSize := MessageSizeType:Control;
+      }
+  }
+
+  action(g_issuePUTX, "g", desc="send data to the L2 cache") {
+    enqueue(requestNetwork_out, RequestMsg, l1_response_latency) {
+      assert(is_valid(cache_entry));
+      out_msg.addr := address;
+      out_msg.Type := CoherenceRequestType:PUTX;
+      out_msg.Dirty := cache_entry.Dirty;
+      out_msg.Requestor:= machineID;
+      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, clusterID));
+      if (cache_entry.Dirty) {
+        out_msg.MessageSize := MessageSizeType:Writeback_Data;
+        out_msg.DataBlk := cache_entry.DataBlk;
+      } else {
+        out_msg.MessageSize := MessageSizeType:Writeback_Control;
+      }
+    }
+  }
+
+  action(j_sendUnblock, "j", desc="send unblock to the L2 cache") {
+    enqueue(unblockNetwork_out, ResponseMsg, to_l2_latency) {
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:UNBLOCK;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, clusterID));
+      out_msg.MessageSize := MessageSizeType:Response_Control;
+      DPRINTF(RubySlicc, "%#x\n", address);
+    }
+  }
+
+  action(jj_sendExclusiveUnblock, "\j", desc="send unblock to the L2 cache") {
+    enqueue(unblockNetwork_out, ResponseMsg, to_l2_latency) {
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:EXCLUSIVE_UNBLOCK;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, clusterID));
+      out_msg.MessageSize := MessageSizeType:Response_Control;
+      DPRINTF(RubySlicc, "%#x\n", address);
+
+    }
+  }
+
+  action(h_profile, "hp", desc="Print the message if it is a profile target") {
+      peek(messageBufferFromL0_in, CoherenceMsg) {
+          if (isProfilingEnabled() && isProfile(in_msg.pc, in_msg.vaddr)) {
+              assert(address == in_msg.addr);
+              DPRINTF(RubyCacheProfile, "L1Hit: Addr: %#x (Virtual Addr: %#x) State: %s, Message: %s\n",
+                      in_msg.addr, in_msg.vaddr, getState(tbe, cache_entry, in_msg.addr), in_msg);
+          }
+      }
+  }
+
+  action(m_profile, "mp", desc="Print the message if it is a profile target") {
+      peek(messageBufferFromL0_in, CoherenceMsg) {
+          if (isProfilingEnabled() && isProfile(in_msg.pc, in_msg.vaddr)) {
+              DPRINTF(RubyCacheProfile, "L1Miss: Addr: %#x (Virtual Addr: %#x) State: %s, Message: %s\n",
+                      in_msg.addr, in_msg.vaddr, getState(tbe, cache_entry, in_msg.addr), in_msg);
+          }
+      }
+  }
+
+  action(h_data_to_l0, "h", desc="If not prefetch, send data to the L0 cache.") {
+      enqueue(bufferToL0_out, CoherenceMsg, l1_response_latency) {
+          assert(is_valid(cache_entry));
+
+          out_msg.addr := address;
+          out_msg.Class := CoherenceClass:DATA;
+          out_msg.Sender := machineID;
+          out_msg.Dest := createMachineID(MachineType:L0Cache, version);
+          out_msg.DataBlk := cache_entry.DataBlk;
+          out_msg.MessageSize := MessageSizeType:Response_Data;
+      }
+
+      cache.setMRU(address);
+  }
+
+  action(hh_xdata_to_l0, "\h", desc="If not prefetch, notify sequencer that store completed.") {
+      enqueue(bufferToL0_out, CoherenceMsg, l1_response_latency) {
+          assert(is_valid(cache_entry));
+
+          out_msg.addr := address;
+          out_msg.Class := CoherenceClass:DATA_EXCLUSIVE;
+          out_msg.Sender := machineID;
+          out_msg.Dest := createMachineID(MachineType:L0Cache, version);
+          out_msg.DataBlk := cache_entry.DataBlk;
+          out_msg.Dirty := cache_entry.Dirty;
+          out_msg.MessageSize := MessageSizeType:Response_Data;
+
+          //cache_entry.Dirty := true;
+      }
+
+      cache.setMRU(address);
+  }
+
+  action(h_stale_data_to_l0, "hs", desc="If not prefetch, send data to the L0 cache.") {
+      enqueue(bufferToL0_out, CoherenceMsg, l1_response_latency) {
+          assert(is_valid(cache_entry));
+
+          out_msg.addr := address;
+          out_msg.Class := CoherenceClass:STALE_DATA;
+          out_msg.Sender := machineID;
+          out_msg.Dest := createMachineID(MachineType:L0Cache, version);
+          out_msg.DataBlk := cache_entry.DataBlk;
+          out_msg.Dirty := cache_entry.Dirty;
+          out_msg.MessageSize := MessageSizeType:Response_Data;
+       }
+   }
+
+  action(i_allocateTBE, "i", desc="Allocate TBE (number of invalidates=0)") {
+    if(!TBEs.areNSlotsAvailable(1, clockEdge())){
+      DPRINTF(RubySlicc, "address: %#x,  don't have enough tbe!\n", address);
+    }
+    check_allocate(TBEs);
+    assert(is_valid(cache_entry));
+    TBEs.allocate(address);
+    set_tbe(TBEs[address]);
+    tbe.Dirty := cache_entry.Dirty;
+    tbe.DataBlk := cache_entry.DataBlk;
+    if (bingoPrefetcher.isEnabled()) {
+      bingoPrefetcher.incrementInflyRequests();
+    }
+  }
+
+  action(k_popL0RequestQueue, "k", desc="Pop mandatory queue.") {
+    peek(messageBufferFromL0_in, CoherenceMsg) {
+      if (in_msg.Class == CoherenceClass:GETS) {
+        cache_entry.setTouched();
+      }
+    }
+    messageBufferFromL0_in.dequeue(clockEdge());
+  }
+
+  action(k_popL0RequestQueue_directly, "kdirect", desc="Pop mandatory queue.") {
+    messageBufferFromL0_in.dequeue(clockEdge());
+  }
+
+  action(l_popL2RequestQueue, "l",
+         desc="Pop incoming request queue and profile the delay within this virtual network") {
+    Tick delay := requestNetwork_in.dequeue(clockEdge());
+    profileMsgDelay(2, ticksToCycles(delay));
+  }
+
+  action(o_popL2ResponseQueue, "o",
+         desc="Pop Incoming Response queue and profile the delay within this virtual network") {
+    peek(responseNetwork_in, ResponseMsg) {
+      if (in_msg.message_buffer_busy_valid) {
+        prefetcher.updateMessageBufferBusy(in_msg.message_buffer_busy);
+      }
+    }
+    Tick delay := responseNetwork_in.dequeue(clockEdge());
+    profileMsgDelay(1, ticksToCycles(delay));
+  }
+
+  action(dp_dropPrepushL2ResponseQueue, "dp",
+         desc="Drop prepush in L2ResponseQueue") {
+    assert(is_valid(cache_entry));
+    dynamicgrouptable.increase_total_multicast();
+    peek(responseNetwork_in, ResponseMsg) {
+      DPRINTF(RubyPrepush, "Dropping prepush Message %s, cache block Addr: %#x State: %s\n",
+              in_msg, address, getState(tbe, cache_entry, address));
+      // assert(in_msg.Prepush && in_msg.PrepushRequestor != machineID);
+    }
+    peek(responseNetwork_in, ResponseMsg) {
+      if (in_msg.message_buffer_busy_valid) {
+        prefetcher.updateMessageBufferBusy(in_msg.message_buffer_busy);
+      }
+    }
+    peek(responseNetwork_in, ResponseMsg) {
+      if (in_msg.is_prepushdata) {
+        ++cache.prepushes_dropped;
+        ++cache.total_prepushes_dropped;
+        ++cache.prepushes_dropped_for_redundancy;
+        ++cache.total_prepushes_dropped_for_redundancy;
+      }
+    }
+    // hypothesis: prepush indicates future reuse, promote to MRU
+    cache.setMRU(address);
+    Tick delay := responseNetwork_in.dequeue(clockEdge());
+    profileMsgDelay(1, ticksToCycles(delay));
+  }
+
+  action(dp_dropPrepushL2ResponseQueueForDeadlock, "dpd",
+         desc="Drop prepush in L2ResponseQueue to avoid protocol deadlock") {
+    assert(is_valid(cache_entry));
+    peek(responseNetwork_in, ResponseMsg) {
+      DPRINTF(RubyPrepush, "Dropping prepush Message %s to avoid deadlock, candidate cache block Addr: %#x State: %s\n",
+              in_msg, address, getState(tbe, cache_entry, address));
+    }
+    ++cache.prepushes_received;
+    ++cache.total_prepushes_received;
+    dynamicgrouptable.increase_total_multicast();
+    ++cache.prepushes_dropped;
+    ++cache.total_prepushes_dropped;
+    ++cache.prepushes_dropped_for_deadlock;
+    ++cache.total_prepushes_dropped_for_deadlock;
+    cache.incrementPrepushDeadlockDropForCacheEntry(cache_entry);
+    Tick delay := responseNetwork_in.dequeue(clockEdge());
+    profileMsgDelay(1, ticksToCycles(delay));
+  }
+
+  action(dp_dropPrepushL2ResponseQueueForCoherence, "dpc",
+         desc="Drop prepush in L2ResponseQueue to avoid protocol deadlock") {
+    // assert(is_valid(cache_entry));
+    assert(is_valid(tbe));
+    peek(responseNetwork_in, ResponseMsg) {
+      DPRINTF(RubyPrepush, "Dropping prepush Message %s for data coherence, cache block Addr: %#x State: %s\n",
+              in_msg, address, getState(tbe, cache_entry, address));
+    }
+    dynamicgrouptable.increase_total_multicast();
+    ++cache.prepushes_dropped;
+    ++cache.total_prepushes_dropped;
+    ++cache.prepushes_dropped_for_coherence;
+    ++cache.total_prepushes_dropped_for_coherence;
+    Tick delay := responseNetwork_in.dequeue(clockEdge());
+    profileMsgDelay(1, ticksToCycles(delay));
+  }
+
+  action(df_deregisterPrepushFilter, "df", desc="Deregister Perpush filter") {
+    peek(responseNetwork_in, ResponseMsg) {
+      if (requestNetwork_out.deregisterPrepush(in_msg.addr, in_msg.Destination, in_msg.PrepushRequestor)) {
+        requestNetwork_in.erasePrepushAddr(in_msg.addr, in_msg.PrepushRequestor);
+      }
+    }
+  }
+
+  action(cs_coherenceSanityCheck, "cs", desc="Sanitiy check for prepush cache coherence") {
+    prepushCoherenceSanityCheck(address, machineID);
+  }
+
+  action(s_deallocateTBE, "s", desc="Deallocate TBE") {
+    TBEs.deallocate(address);
+    unset_tbe();
+    if (bingoPrefetcher.isEnabled()) {
+      bingoPrefetcher.decrementInflyRequests();
+    }
+  }
+
+  action(u_writeDataFromL0Request, "ureql0", desc="Write data to cache") {
+    peek(messageBufferFromL0_in, CoherenceMsg) {
+      assert(is_valid(cache_entry));
+      if (in_msg.Dirty) {
+          cache_entry.DataBlk := in_msg.DataBlk;
+          cache_entry.Dirty := in_msg.Dirty;
+      }
+    }
+  }
+
+  action(u_writeDataFromL2Response, "uresl2", desc="Write data to cache") {
+    peek(responseNetwork_in, ResponseMsg) {
+      assert(is_valid(cache_entry));
+      cache_entry.DataBlk := in_msg.DataBlk;
+      cache_entry.Dirty := in_msg.Dirty;
+    }
+  }
+
+  action(u_writeDataFromL0Response, "uresl0", desc="Write data to cache") {
+    peek(messageBufferFromL0_in, CoherenceMsg) {
+      assert(is_valid(cache_entry));
+      if (in_msg.Dirty) {
+          cache_entry.DataBlk := in_msg.DataBlk;
+          cache_entry.Dirty := in_msg.Dirty;
+      }
+    }
+  }
+
+  action(q_updateAckCount, "q", desc="Update ack count") {
+    peek(responseNetwork_in, ResponseMsg) {
+      assert(is_valid(tbe));
+      tbe.pendingAcks := tbe.pendingAcks - in_msg.AckCount;
+      APPEND_TRANSITION_COMMENT(in_msg.AckCount);
+      APPEND_TRANSITION_COMMENT(" p: ");
+      APPEND_TRANSITION_COMMENT(tbe.pendingAcks);
+    }
+  }
+
+  action(ff_deallocateCacheBlock, "\f",
+         desc="Deallocate L1 cache block.") {
+    if (cache.isTagPresent(address)) {
+      if (cache_entry.isPrepushed()) {
+        if (cache_entry.isTouched()) {
+          dynamicgrouptable.increase_total_multicast();
+          DPRINTF(RubyDPM, "DPM: Observe hit: Addr: %#x\n", address);
+        } else {
+          dynamicgrouptable.increase_unused_counter();
+          DPRINTF(RubyDPM, "DPM: Observe unused: Addr: %#x\n", address);
+        }
+      }
+      if (cache_entry.isPrepushed()) {
+        if (cache_entry.isTouched()) {
+          if (enable_prefetch) {
+            if (enable_store_pc_in_cacheline) {
+              prefetcher.update_pattern_used(address, cache_entry.install_pc);
+            } else {
+              prefetcher.update_pattern_used(address, address);
+            }
+          }
+        } else {
+          if (enable_prefetch) {
+            if (enable_store_pc_in_cacheline) {
+              prefetcher.update_pattern_unused(address, cache_entry.install_pc);
+            } else {
+              prefetcher.update_pattern_unused(address, address);
+            }
+          }
+        }
+      }
+      cache.deallocate(address);
+    }
+    if (is_valid(cache_entry)) {
+      if (enable_prefetch && cache_entry.isPrefetch) {
+        prefetcher.observePfEvictUnused(address);
+      }
+    }
+    /**
+     * ! GemForge
+     * Although it's called observeFill, BingoPrefetcher only
+     * cares about evicted address, so we call it here.
+     */
+    if (bingoPrefetcher.isEnabled()) {
+      Addr evictedAddr := address;
+      bingoPrefetcher.observeEvict(evictedAddr);
+    }
+    unset_cache_entry();
+  }
+
+  action(oo_allocateCacheBlock, "\o", desc="Set cache tag equal to tag of block B.") {
+    if (is_invalid(cache_entry)) {
+      set_cache_entry(cache.allocate(address, new Entry));
+    }
+  }
+
+  action(sp_setPrepushed, "\sp", desc="Set cache entry as a prepushed one.") {
+    cache_entry.setPrepushed();
+    peek(responseNetwork_in, ResponseMsg) {
+      if ((in_msg.Prefetch == PrefetchBit:Yes) && enable_prefetch) {
+        prefetcher.register_prefetch_pages(address, in_msg.pc);
+        cache_entry.install_pc := in_msg.pc;
+      }
+    }
+  }
+
+  action(se_setEarlyPrepushed, "\se", desc="Set cache entry as a prepushed one for a demand request.") {
+    cache_entry.setEarlyPrepushed();
+  }
+
+  action(st_setTouched, "\st", desc="Set cache entry touched.") {
+    cache_entry.setTouched();
+  }
+
+  action(zp_stallAndWaitPrefetchQueue, "\zp", desc="recycle prefetch queue") {
+    stall_and_wait(prefetchQueue_in, address);
+  }
+
+  action(z0_stallAndWaitL0Queue, "\z0", desc="recycle L0 request queue") {
+    // if (is_valid(cache_entry)) {
+    //   if (cache_entry.IsPrefetcht1()) {
+    //     ++cache.software_prefetch_partial_hit;
+    //   }
+    // }
+    stall_and_wait(messageBufferFromL0_in, address);
+  }
+
+  action(z2_stallAndWaitL2Queue, "\z2", desc="recycle L2 request queue") {
+    stall_and_wait(requestNetwork_in, address);
+  }
+
+  action(zp2_stallAndWaitL2ResponseQueue, "\zp2", desc="recycle L2 response queue") {
+    stall_and_wait(responseNetwork_in, address);
+  }
+
+  action(kd_wakeUpDependents, "kd", desc="wake-up dependents") {
+    wakeUpAllBuffers(address);
+  }
+
+  action(uu_profileMiss, "\um", desc="Profile the demand miss") {
+      ++cache.demand_misses;
+  }
+
+  action(uu_profileHit, "\uh", desc="Profile the demand hit") {
+      ++cache.demand_hits;
+  }
+
+  action(uu_profilePrepush, "\up", desc="Profile prepush") {
+      ++cache.prepushes_received;
+      ++cache.total_prepushes_received;
+      dynamicgrouptable.increase_total_multicast();
+  }
+
+  action(uu_profileRedundantPrepush, "\upr", desc="Profile redundant prepush") {
+      ++cache.redundant_prepushes_received;
+      ++cache.total_redundant_prepushes_received;
+  }
+
+  action(record_Write_Invalidation_Start_ticks, "rwist", desc="Record the Write Invalidation Start Ticks"){
+      cache_entry.start_ticks := clockEdge();
+  }
+
+  action(profile_Write_Invalidation_time, "pwit", desc="Profile the tick used in the write invalidation"){
+      cache_entry.ticks_used := clockEdge() - cache_entry.start_ticks; 
+      cache.total_writeinvalidation_ticks := cache.total_writeinvalidation_ticks + cache_entry.ticks_used;
+      ++cache.total_writeinvalidation_times;
+  }
+
+  action(record_Load_Start_ticks, "rlst", desc="Record the Load Start Ticks"){
+    cache_entry.load_profile_enabled := true;
+    cache_entry.start_ticks := clockEdge();
+}
+
+  action(profile_Load_time, "plt", desc="Profile the tick used in the Load"){
+    if (cache_entry.load_profile_enabled) {
+      cache_entry.ticks_used := clockEdge() - cache_entry.start_ticks; 
+      cache.total_load_ticks := cache.total_load_ticks + cache_entry.ticks_used;
+      cache_entry.load_profile_enabled := false;
+    }
+  }
+
+  // PrefetchT1 Support
+  action(a_issuePrepushGETS, "apgets", desc="issue prepushgets"){
+    peek(messageBufferFromL0_in, CoherenceMsg) {
+      enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.vaddr := in_msg.vaddr;
+        out_msg.Type := CoherenceRequestType:GETS;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, clusterID));
+        DPRINTF(RubySlicc, "address: %#x, destination: %s\n",
+                address, out_msg.Destination);
+        out_msg.MessageSize := MessageSizeType:Control;
+        out_msg.AccessMode := in_msg.AccessMode;
+        out_msg.Prefetch := in_msg.Prefetch;
+        out_msg.pc := in_msg.pc;
+
+        //Add for dynamic group multicast
+        if (in_msg.Class == CoherenceClass:GETS_PREFETCHT1_MULTICAST) {
+          DPRINTF(RubyDPM, "Prefetch Multicast Request\n");
+          if (enable_in_network_filter) {
+            out_msg.is_profile := true;
+          } else {
+            if (dynamicgrouptable.is_leader(in_msg.pc, mapAddressToRange(address, MachineType:L2Cache,
+              l2_select_low_bit, l2_select_num_bits, clusterID))) {
+              out_msg.is_leader := true;
+            } else {
+              out_msg.is_leader := false;
+            }
+            if (dynamicgrouptable.need_profile(in_msg.pc, mapAddressToRange(address, MachineType:L2Cache,
+              l2_select_low_bit, l2_select_num_bits, clusterID))) {
+              out_msg.is_profile := true;
+            } else {
+              out_msg.is_profile := false;
+            }
+          }
+        } else {
+          out_msg.is_leader := false;
+          out_msg.is_profile := false;
+        }
+      }
+
+      if ((in_msg.Class == CoherenceClass:GETS_PREFETCHT1) || (in_msg.Class == CoherenceClass:GETS_PREFETCHT1_MULTICAST)) {
+        cache_entry.SetPrefetcht1();
+      }
+      cache_entry.request_sent := true;
+    }
+  }
+
+  // PrefetchT1 Support
+  action(a_issueGETS_Multicast_Try, "gets_mul", desc="issue prepushgets"){
+    peek(messageBufferFromL0_in, CoherenceMsg) {
+      enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.vaddr := in_msg.vaddr;
+        out_msg.Type := CoherenceRequestType:GETS;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, clusterID));
+        DPRINTF(RubySlicc, "address: %#x, destination: %s\n",
+                address, out_msg.Destination);
+        out_msg.MessageSize := MessageSizeType:Control;
+        out_msg.AccessMode := in_msg.AccessMode;
+        out_msg.Prefetch := in_msg.Prefetch;
+        out_msg.pc := in_msg.pc;
+
+        //Add for dynamic group multicast
+        if (enable_in_network_filter) {
+          out_msg.is_profile := true;
+        } else {
+          if (dynamicgrouptable.is_leader(in_msg.pc, mapAddressToRange(address, MachineType:L2Cache,
+            l2_select_low_bit, l2_select_num_bits, clusterID))) {
+            out_msg.is_leader := true;
+          } else {
+            out_msg.is_leader := false;
+          }
+          if (dynamicgrouptable.need_profile(in_msg.pc, mapAddressToRange(address, MachineType:L2Cache,
+            l2_select_low_bit, l2_select_num_bits, clusterID))) {
+            out_msg.is_profile := true;
+          } else {
+            out_msg.is_profile := false;
+          }
+        }
+      }
+      cache_entry.request_sent := true;
+    }
+  }
+
+  action(set_prefetcht1, "spt1", desc="unset the tag of prefetcht1"){
+    peek(messageBufferFromL0_in, CoherenceMsg) {
+      if ((in_msg.Class == CoherenceClass:GETS_PREFETCHT1) || (in_msg.Class == CoherenceClass:GETS_PREFETCHT1_MULTICAST)) {
+        cache_entry.SetPrefetcht1();
+      }
+    }
+  }
+
+  action(unset_prefetcht1, "usp", desc="unset the tag of prefetcht1"){
+    cache_entry.UnsetPrefetcht1();
+    cache_entry.setPrefetched();
+  }
+
+  action(update_share_pc_table, "uspt", desc="update share pc table") {
+    peek(requestNetwork_in, RequestMsg) {
+      prefetcher.setSharedPattern(in_msg.pc, true);
+      dynamicgrouptable.update_sharer_table(machineID, in_msg.Requestor, in_msg.pc, 
+                          in_msg.share_core_setting, in_msg.share_core_valid);
+      update_waitlist_hostswitch_hpm(machineID, in_msg.Requestor, in_msg.pc, in_msg.share_core_setting, in_msg.share_core_valid, MachineType:L2Cache, l2_select_low_bit, l2_select_num_bits, clusterID);
+    }
+  }
+
+  action(inv_share_pc_table, "ispt", desc="invalidate share pc table") {
+    peek(requestNetwork_in, RequestMsg) {
+      // dynamicgrouptable.invalidate_sharer_table(in_msg.Requestor, in_msg.pc);
+      prefetcher.setInvPattern(in_msg.pc);
+      // update_waitlist_forInvalidPattern_hpm(machineID, in_msg.Requestor, in_msg.pc, MachineType:L2Cache, l2_select_low_bit, l2_select_num_bits, clusterID);
+    }
+  }
+
+  action(update_single_pc_table, "usinglept", desc="update share pc table") {
+    peek(requestNetwork_in, RequestMsg) {
+      prefetcher.setSharedPattern(in_msg.pc, false);
+    }
+  }
+
+  action(set_multicast_bit, "smb", desc="Set the prepush bit in the cacheline"){
+    cache_entry.multicasted := true;
+  }
+
+  action(set_accessed_bit, "sab", desc="Set the prepush bit in the cacheline"){
+    cache_entry.accessed := true;
+  }
+
+  action(inform_followers_if_leader, "ifil", desc="Inform the followers if it is the leader"){
+    if (enable_leader_inform_followers) {
+      peek(requestNetwork_in, RequestMsg) {
+        if (in_msg.share_core_setting.isElement(machineID)) {
+          enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
+            out_msg.addr := in_msg.addr;
+            out_msg.pc := in_msg.pc;
+            out_msg.Requestor := in_msg.Requestor;
+            out_msg.Destination := in_msg.Destination;
+            out_msg.Destination.remove(machineID);
+            out_msg.Type := CoherenceRequestType:CONFIG_REQ;
+            out_msg.MessageSize := MessageSizeType:Request_Control;
+            out_msg.share_core_setting := in_msg.share_core_setting;
+            out_msg.share_core_valid := in_msg.share_core_valid;
+          }
+        }
+      }
+    }
+  }
+
+  action(spi_setPrefetchIssued, "spi", desc="Set Prefetch Issued") {
+    // ++cache.software_prefetch_issued;
+  }
+
+  action(set_prefetched, "sprefetch", desc="set prefetched tag"){
+    cache_entry.setPrefetched();
+  }
+
+   /**
+   * Actions for prefetcher.
+   */
+  action(ph_observeHit, "\ph", desc="Inform the prefetcher about the hit") {
+    peek(messageBufferFromL0_in, CoherenceMsg) {
+      if (enable_prefetch) {
+        if (cache_entry.isPrefetch) {
+          if (enable_hardware_prefetch_multicast) {
+            prefetcher.observePfHitwithPC(address, in_msg.pc);
+          } else {
+            prefetcher.observePfHit(address);
+          }
+          cache_entry.isPrefetch := false;
+        } else {
+          if (enable_hardware_prefetch_multicast) {
+            prefetcher.observeHitWithPC(address, RubyRequestType:LD, in_msg.pc, dynamicgrouptable.is_enable_multicast());
+          } else {
+            prefetcher.observeHit(address, RubyRequestType:LD);
+          }
+        }
+      }
+    }
+    if (cache_entry.isPrefetch) {
+      cache_entry.isPrefetch := false;
+      if (bingoPrefetcher.isEnabled()) {
+        bingoPrefetcher.observePfHit(address);
+      }
+    }
+    peek(messageBufferFromL0_in, CoherenceMsg) {
+      if (bingoPrefetcher.isEnabled()) {
+        if ((in_msg.Class == CoherenceClass:GETS) && (in_msg.Prefetch == PrefetchBit:No)) {
+          bingoPrefetcher.observeReq(address, in_msg.pc, true, RubyRequestType:LD);
+        }
+      }
+    }
+  }
+
+  action(pm_observeMiss, "\pm", desc="Inform the prefetcher about the miss") {
+    peek(messageBufferFromL0_in, CoherenceMsg) {
+      if (enable_prefetch) {
+        // We always use LD as the prefetch type.
+        if (enable_hardware_prefetch_multicast) {
+          prefetcher.observeMissWithPC(address, RubyRequestType:LD, in_msg.pc, dynamicgrouptable.is_enable_multicast());
+        } else {
+          prefetcher.observeMiss(address, RubyRequestType:LD);
+        }
+      }
+      if (bingoPrefetcher.isEnabled()) {
+        if ((in_msg.Class == CoherenceClass:GETS) && (in_msg.Prefetch == PrefetchBit:No)){
+          bingoPrefetcher.observeReq(address, in_msg.pc, false, RubyRequestType:LD);
+        }
+      }
+    }
+  }
+
+  action(ppm_observePfMiss, "\ppm",
+         desc="Inform the prefetcher about the partial miss") {
+    if (enable_prefetch) {
+      peek(messageBufferFromL0_in, CoherenceMsg) {
+        if (enable_hardware_prefetch_multicast) {
+          prefetcher.observePfMisswithPC(address, in_msg.pc, dynamicgrouptable.is_enable_multicast());
+        } else {
+          prefetcher.observePfMiss(address);
+        }
+      }
+    }
+  }
+
+  action(pph_observePfCached, "\pph",
+         desc="Inform the prefetcher about the already cached pf req") {
+    if (enable_prefetch) {
+      peek(prefetchQueue_in, RubyRequest) {
+        if (enable_hardware_prefetch_multicast && in_msg.is_request_withpc) {
+          prefetcher.observePfAlreadyCachedWithPC(address, in_msg.pc);
+        } else {
+          prefetcher.observePfAlreadyCached(address);
+        }
+      }
+    }
+  }
+
+  action(pph_observePfTransient, "\ppt",
+    desc="Inform the prefetcher about the transient pf req") {
+    if (enable_prefetch) {
+      prefetcher.observePfTransient(address);
+    }
+  }
+
+  action(mp_markPrefetched, "mpp", desc="Set the isPrefetch flag") {
+    assert(is_valid(cache_entry));
+    cache_entry.isPrefetch := true;
+    cache_entry.setPrefetched();
+  }
+
+  action(ap_issuePfGETS, "ap", desc="Issue prefetch GETS") {
+    peek(prefetchQueue_in, RubyRequest) {
+      enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:GETS;
+        out_msg.Requestor:= machineID;
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, clusterID));
+        DPRINTF(RubySlicc, "address: %#x, destination: %s\n",
+                address, out_msg.Destination);
+        out_msg.MessageSize := MessageSizeType:Control;
+        out_msg.Prefetch := in_msg.Prefetch;
+        out_msg.AccessMode := in_msg.AccessMode;
+
+        out_msg.is_leader := false;
+        out_msg.is_profile := false;
+      }
+      cache_entry.request_sent := true;
+    }
+  }
+
+  action(ap_issuePfGETSMulticast, "apm", desc="Issue prefetch GETS") {
+    peek(prefetchQueue_in, RubyRequest) {
+      enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:GETS;
+        out_msg.Requestor:= machineID;
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, clusterID));
+        DPRINTF(RubySlicc, "address: %#x, destination: %s\n",
+                address, out_msg.Destination);
+        out_msg.MessageSize := MessageSizeType:Control;
+        out_msg.Prefetch := in_msg.Prefetch;
+        out_msg.AccessMode := in_msg.AccessMode;
+
+        out_msg.is_demand_gets := false;
+        out_msg.is_hwprefetch_gets := true;
+        if (prefetcher.has_hashed_pc(in_msg.pc) && enable_enqueue_with_pc) {
+          out_msg.pc := in_msg.pc;
+          if (enable_in_network_filter) {
+            out_msg.is_profile := true;
+          } else {
+            if (dynamicgrouptable.is_leader(in_msg.pc, mapAddressToRange(address, MachineType:L2Cache,
+              l2_select_low_bit, l2_select_num_bits, clusterID))) {
+              out_msg.is_leader := true;
+            } else {
+              out_msg.is_leader := false;
+            }
+            if (dynamicgrouptable.need_profile(in_msg.pc, mapAddressToRange(address, MachineType:L2Cache,
+              l2_select_low_bit, l2_select_num_bits, clusterID))) {
+              out_msg.is_profile := true;
+            } else {
+              out_msg.is_profile := false;
+            }
+          }
+        } else {
+          out_msg.is_leader := false;
+          out_msg.is_profile := false;
+        }
+      }
+      cache_entry.request_sent := true;
+    }
+  }
+  
+  action(kp_popPrefetchQueue, "kp", desc="Pop prefetch queue.") {
+    peek(prefetchQueue_in, RubyRequest) {
+      // Normal prefetch request.
+      prefetchQueue_in.dequeue(clockEdge());
+    }
+    if (bingoPrefetcher.isEnabled()) {
+      bingoPrefetcher.decrementInqueuePfRequests();
+    }
+  }
+
+  action(set_ifPrefetched, "sip", desc="Set if is prefetched.") {
+    peek(responseNetwork_in, ResponseMsg) {
+      assert(is_valid(cache_entry));
+      if (in_msg.Prefetch == PrefetchBit:Yes) {
+        cache_entry.isPrefetch := true;
+      }
+      if ((in_msg.Prefetch == PrefetchBit:Yes) && enable_prefetch) {
+        prefetcher.register_prefetch_pages(address, in_msg.pc);
+        cache_entry.install_pc := in_msg.pc;
+      }
+    }
+  }
+
+  action(allocate_waitlist_from_prefetch_queue, "awaitlist_prefetch", desc="allocate the waitlist"){
+    peek(prefetchQueue_in, RubyRequest) {
+      waitlist_register_hpm(in_msg.LineAddress, in_msg.LineAddress, in_msg.AccessMode, in_msg.Prefetch, in_msg.pc, curCycle());
+    }
+    ++cache.total_register_waitlist;
+  }
+
+  action(a_issueTimeoutPfGETS, "atimeout", desc="issue timeout gets"){
+    enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
+      out_msg.addr := gettimeout_waitlist_addr();
+      out_msg.vaddr := gettimeout_waitlist_vaddr();
+      out_msg.Type := CoherenceRequestType:GETS;
+      out_msg.Requestor := machineID;
+      out_msg.Destination.add(mapAddressToRange(gettimeout_waitlist_addr(), MachineType:L2Cache,
+                        l2_select_low_bit, l2_select_num_bits, clusterID));
+      DPRINTF(RubyDPM, "Timeout Request: Addr: %#x State: %s\n",
+        gettimeout_waitlist_addr(), getState(tbe, cache_entry, gettimeout_waitlist_addr()));
+      DPRINTF(RubySlicc, "address: %#x, destination: %s\n",
+        gettimeout_waitlist_addr(), out_msg.Destination);
+      out_msg.MessageSize := MessageSizeType:Control;
+      out_msg.AccessMode := gettimeout_waitlist_AccessMode();
+      out_msg.Prefetch := gettimeout_waitlist_Prefetch();
+      out_msg.pc := gettimeout_waitlist_pc();
+      out_msg.is_leader := false;
+      out_msg.is_profile := false;
+      out_msg.is_timeout := true;
+      out_msg.is_hwprefetch_gets := true;
+    }
+    cache_entry.request_sent := true;
+    ++cache.total_guest_timeout;
+    cache_entry.timeout_wait := true;
+  }
+
+  action(drop_top_waitlist, "dtw", desc="drop the timeout waitlist"){
+    pop_waitlist(address);
+  }
+
+  action(deregister_guesttohost_request, "dgr", desc="Deregister guest to host request"){
+    deallocate_hostswitch_waitlist();
+  }
+
+  action(a_issueSwitchHostGETS, "aswitchhost", desc="issue switch host gets"){
+    enqueue(requestNetwork_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := switchhost_waitlist_addr();
+        out_msg.vaddr := switchhost_waitlist_vaddr();
+        out_msg.Type := CoherenceRequestType:GETS;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToRange(switchhost_waitlist_addr(), MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, clusterID));
+        DPRINTF(RubySlicc, "address: %#x, destination: %s\n",
+                switchhost_waitlist_addr(), out_msg.Destination);
+        out_msg.MessageSize := MessageSizeType:Control;
+        out_msg.AccessMode := switchhost_waitlist_AccessMode();
+        out_msg.Prefetch := switchhost_waitlist_Prefetch();
+        out_msg.pc := switchhost_waitlist_pc();
+        out_msg.is_leader := false;
+        out_msg.is_profile := false;
+      }
+      cache_entry.request_sent := true;
+    ++cache.total_guest_to_host_request;
+  }
+
+  action(deregister_waitlist, "deregister_waitlist", desc="deregister waitlist"){
+    waitlist_deregister(address);
+  }
+
+  action(ps_setStorePattern, "setStorePattern", desc="set Store For Pattern"){
+    if (enable_prefetch && enable_setStorePattern) {
+    // if (enable_prefetch && (!cache_entry.isPrefetch)) {
+      prefetcher.setStoreForPattern(address);
+    }
+  }
+
+  //*****************************************************
+  // TRANSITIONS
+  //*****************************************************
+
+  // Transitions for Load/Store/Replacement/WriteBack from transient states
+  transition({IS, IM, IS_I, M_I, SM, SINK_WB_ACK, S_IL0, M_IL0, E_IL0, MM_IL0},
+             {Ifetch, Load, GetS_Multicast_Try, Store, L1_Replacement, GetS_prefetcht1, GetS_prefetcht1_block, GetS_Multicast_Try_block}) {
+    z0_stallAndWaitL0Queue;
+  }
+
+  // For {S|M|E|MM}_IL0 states, it will go to L0_Invalidate_Prepush first;
+  // after the state changes to stable state, it go to L1_Replacement_Prepush
+
+  transition({IS, PF_ISS, IM, IS_I, SM}, L1_Replacement_Prepush) {
+    // Drop prepush data to avoid protocol deadlock
+    df_deregisterPrepushFilter;
+    dp_dropPrepushL2ResponseQueueForDeadlock;
+  }
+
+  transition({PF_ISS,PF_ISS_I}, {Store, L1_Replacement}) {
+    z0_stallAndWaitL0Queue;
+  }
+
+  transition({IS,IM,IS_I,M_I,SM,SINK_WB_ACK,S_IL0,M_IL0,E_IL0,MM_IL0,PF_ISS,PF_ISS_I},
+             PF_L1_Replacement) {
+    zp_stallAndWaitPrefetchQueue;
+  }
+
+  transition(I, PF_Load, PF_ISS) {
+    oo_allocateCacheBlock;
+    // record_Load_Start_ticks;
+    i_allocateTBE;
+    ap_issuePfGETS;
+    kp_popPrefetchQueue;
+  }
+
+  transition(I, PF_Load_MulticastTry, PF_ISS) {
+    oo_allocateCacheBlock;
+    // record_Load_Start_ticks;
+    i_allocateTBE;
+    ap_issuePfGETSMulticast;
+    kp_popPrefetchQueue;
+  }
+
+  transition(I, PF_Load_Wait, PF_ISS) {
+    oo_allocateCacheBlock;
+    // record_Load_Start_ticks;
+    i_allocateTBE;
+    allocate_waitlist_from_prefetch_queue;
+    kp_popPrefetchQueue;
+  }
+
+  transition(PF_ISS, Load, IS) {
+    uu_profileMiss,
+    ppm_observePfMiss;
+    k_popL0RequestQueue;
+  }
+
+  transition(PF_ISS_I, Load, IS_I) {
+    uu_profileMiss;
+    ppm_observePfMiss;
+    k_popL0RequestQueue;
+  }
+
+  //transition({IM, M_I, SM, SINK_WB_ACK, M_IL0, E_IL0, MM_IL0}, Data_Prepush) {
+  transition({IM, SM, SINK_WB_ACK}, Data_Prepush) {
+    // Drop prepush data for data coherence
+    deregister_waitlist;
+    df_deregisterPrepushFilter;
+    dp_dropPrepushL2ResponseQueueForCoherence;
+  }
+
+  transition({IM, SM, SINK_WB_ACK}, Data_Prepush_prefetcht1) {
+    // Drop prepush data for data coherence
+    deregister_waitlist;
+    df_deregisterPrepushFilter;
+    unset_prefetcht1;
+    dp_dropPrepushL2ResponseQueueForCoherence;
+  }
+
+  transition({S, SS, S_IL0, SM_IL0, SM, IM}, Prepush_Redundancy_Drop) {
+    // Drop prepush data
+    deregister_waitlist;
+    df_deregisterPrepushFilter;
+    dp_dropPrepushL2ResponseQueue;
+  }
+
+  transition({PF_ISS, IS}, Prepush_Redundancy_Drop) {
+    // Drop prepush data
+    deregister_waitlist;
+    df_deregisterPrepushFilter;
+    dp_dropPrepushL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition({S, SS, S_IL0, SM_IL0, SM, IM}, Demand_Redundancy_Drop) {
+    // Drop prepush data
+    deregister_waitlist;
+    dp_dropPrepushL2ResponseQueue;
+  }
+
+  transition({EE, MM, M, E, M_IL0, E_IL0, MM_IL0}, Prepush_Deadlock_Drop) {
+    // Drop prepush to avoid protocol deadlock
+    deregister_waitlist;
+    df_deregisterPrepushFilter;
+    dp_dropPrepushL2ResponseQueueForDeadlock;
+  }
+
+  transition(I, Ifetch, IS) {
+    oo_allocateCacheBlock;
+    record_Load_Start_ticks;
+    i_allocateTBE;
+    ai_issueGETINSTR;
+    uu_profileMiss;
+    k_popL0RequestQueue;
+  }
+
+  transition(I, Load, IS) {
+    oo_allocateCacheBlock;
+    record_Load_Start_ticks;
+    i_allocateTBE;
+    a_issueGETS;
+    uu_profileMiss;
+    pm_observeMiss;
+    m_profile;
+    k_popL0RequestQueue;
+  }
+
+  transition(I, GetS_Multicast_Try, IS) {
+    oo_allocateCacheBlock;
+    // record_Load_Start_ticks;
+    i_allocateTBE;
+    a_issueGETS_Multicast_Try;
+    uu_profileMiss;
+    m_profile;
+    k_popL0RequestQueue;
+  }
+
+  transition(I, GetS_prefetcht1, IS) {
+    oo_allocateCacheBlock;
+    // record_Load_Start_ticks;
+    i_allocateTBE;
+    a_issuePrepushGETS;
+    spi_setPrefetchIssued;
+    // uu_profileMiss;
+    m_profile;
+    k_popL0RequestQueue;
+  }
+
+  transition(I, GetS_prefetcht1_block, IS) {
+    oo_allocateCacheBlock;
+    // record_Load_Start_ticks;
+    set_prefetcht1;
+    i_allocateTBE;
+    m_profile;
+    k_popL0RequestQueue;
+  }
+
+  transition(I, GetS_Multicast_Try_block, IS) {
+    oo_allocateCacheBlock;
+    // record_Load_Start_ticks;
+    i_allocateTBE;
+    m_profile;
+    k_popL0RequestQueue;
+  }
+
+  transition(I, GetS_prefetcht1_drop, IS) {
+    k_popL0RequestQueue;
+  }
+
+  transition(I, GetS_Multicast_Try_drop, IS) {
+    k_popL0RequestQueue_directly;
+  }
+
+  transition(I, Store, IM) {
+    oo_allocateCacheBlock;
+    record_Write_Invalidation_Start_ticks;
+    i_allocateTBE;
+    b_issueGETX;
+    uu_profileMiss;
+    pm_observeMiss;
+    k_popL0RequestQueue;
+  }
+
+  transition(I, Inv) {
+    fi_sendInvAck;
+    l_popL2RequestQueue;
+  }
+
+  transition(I, Install_Prepush_Data, SS) {
+    deregister_waitlist;
+    df_deregisterPrepushFilter;
+    oo_allocateCacheBlock;
+    sp_setPrepushed;
+    u_writeDataFromL2Response;
+    set_ifPrefetched;
+    o_popL2ResponseQueue;
+
+    //Set multicast bit
+    set_multicast_bit;
+    set_prefetched;
+  }
+
+  transition(I, DataS_fromL1_StateI, SS) {
+    deregister_waitlist;
+    df_deregisterPrepushFilter;
+    oo_allocateCacheBlock;
+    u_writeDataFromL2Response;
+    j_sendUnblock;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  // Transitions from Shared
+  transition({S,SS}, Ifetch, S) {
+    h_profile;
+    st_setTouched;
+    h_data_to_l0;
+    uu_profileHit;
+    set_accessed_bit;
+    k_popL0RequestQueue;
+  }
+
+  transition({S,SS}, {Load, GetS_Multicast_Try}, S) {
+    deregister_waitlist;
+    h_profile;
+    st_setTouched;
+    h_data_to_l0;
+    uu_profileHit;
+    ph_observeHit;
+    set_accessed_bit;
+    k_popL0RequestQueue;
+  }
+
+  transition({S,SS}, {GetS_prefetcht1, GetS_prefetcht1_block, GetS_Multicast_Try_block, GetS_prefetcht1_drop, GetS_Multicast_Try_drop}){
+    // uu_profileHit;
+    deregister_waitlist;
+    h_profile;
+    st_setTouched;
+    set_accessed_bit;
+    k_popL0RequestQueue;
+  }
+
+  transition({S,SS}, Store, SM) {
+    record_Write_Invalidation_Start_ticks;
+    i_allocateTBE;
+    c_issueUPGRADE;
+    ps_setStorePattern;
+    uu_profileMiss;
+    k_popL0RequestQueue;
+  }
+
+  transition(SS, {L1_Replacement, L1_Replacement_Prepush, PF_L1_Replacement}, I) {
+    ff_deallocateCacheBlock;
+  }
+
+  transition(S, {L0_Invalidate_Own, PF_L0_Invalidate_Own}, S_IL0) {
+    // forward_eviction_to_L0_own;
+    forward_prepush_eviction_to_L0_own;
+  }
+
+  transition(S, L0_Invalidate_Prepush, S_IL0) {
+    forward_prepush_eviction_to_L0_own;
+  }
+
+  transition(S, L0_Invalidate_Else, S_IL0) {
+    forward_eviction_to_L0_else;
+  }
+
+  transition(SS, Inv, I) {
+    fi_sendInvAck;
+    ff_deallocateCacheBlock;
+    l_popL2RequestQueue;
+  }
+
+  transition(S, L0_Nonsilent_Evict, SS) {
+    k_popL0RequestQueue;
+  }
+
+  transition(S, L0_New_Victim, I) {
+    ff_deallocateCacheBlock;
+    k_popL0RequestQueue;
+    kd_wakeUpDependents;
+  }
+
+  // Transitions from Exclusive
+
+  transition({EE,MM}, Store, M) {
+    hh_xdata_to_l0;
+    uu_profileHit;
+    // ps_setStorePattern;
+    k_popL0RequestQueue;
+  }
+
+  transition(EE, {L1_Replacement, L1_Replacement_Prepush, PF_L1_Replacement}, M_I) {
+    // silent E replacement??
+    i_allocateTBE;
+    g_issuePUTX;   // send data, but hold in case forwarded request
+    ff_deallocateCacheBlock;
+  }
+
+  transition(EE, Inv, I) {
+    // don't send data
+    fi_sendInvAck;
+    ff_deallocateCacheBlock;
+    l_popL2RequestQueue;
+  }
+
+  transition(EE, Fwd_GETX, I) {
+    d_sendDataToRequestor;
+    ff_deallocateCacheBlock;
+    l_popL2RequestQueue;
+  }
+
+  transition(EE, {Fwd_GETS, Fwd_GET_INSTR}, SS) {
+    d_sendDataToRequestor;
+    d2_sendDataToL2;
+    l_popL2RequestQueue;
+  }
+
+  transition(E, {L0_Invalidate_Own, PF_L0_Invalidate_Own}, E_IL0) {
+    // forward_eviction_to_L0_own;
+    forward_prepush_eviction_to_L0_own;
+  }
+
+  transition(E, L0_Invalidate_Prepush, E_IL0) {
+    forward_prepush_eviction_to_L0_own;
+  }
+
+  transition(E, L0_Invalidate_Else, E_IL0) {
+    forward_eviction_to_L0_else;
+  }
+
+  // Transitions from Modified
+  transition(MM, {L1_Replacement, L1_Replacement_Prepush, PF_L1_Replacement}, M_I) {
+    i_allocateTBE;
+    g_issuePUTX;   // send data, but hold in case forwarded request
+    ff_deallocateCacheBlock;
+  }
+
+  transition({M,E}, WriteBack, MM) {
+    u_writeDataFromL0Request;
+    k_popL0RequestQueue;
+  }
+
+  transition(M_I, WB_Ack, I) {
+    s_deallocateTBE;
+    o_popL2ResponseQueue;
+    ff_deallocateCacheBlock;
+    kd_wakeUpDependents;
+  }
+
+  transition(MM, Inv, I) {
+    f_sendDataToL2;
+    ff_deallocateCacheBlock;
+    l_popL2RequestQueue;
+  }
+
+  transition(M_I, Inv, SINK_WB_ACK) {
+    ft_sendDataToL2_fromTBE;
+    l_popL2RequestQueue;
+  }
+
+  transition(MM, Fwd_GETX, I) {
+    d_sendDataToRequestor;
+    ff_deallocateCacheBlock;
+    l_popL2RequestQueue;
+  }
+
+  transition(MM, {Fwd_GETS, Fwd_GET_INSTR}, SS) {
+    d_sendDataToRequestor;
+    d2_sendDataToL2;
+    l_popL2RequestQueue;
+  }
+
+  transition(M, {L0_Invalidate_Own, PF_L0_Invalidate_Own}, M_IL0) {
+    // forward_eviction_to_L0_own;
+    forward_prepush_eviction_to_L0_own;
+  }
+
+  transition(M, L0_Invalidate_Prepush, M_IL0) {
+    forward_prepush_eviction_to_L0_own;
+  }
+
+  transition(M, L0_Invalidate_Else, M_IL0) {
+    forward_eviction_to_L0_else;
+  }
+
+  transition(M_I, Fwd_GETX, SINK_WB_ACK) {
+    dt_sendDataToRequestor_fromTBE;
+    l_popL2RequestQueue;
+  }
+
+  transition(M_I, {Fwd_GETS, Fwd_GET_INSTR}, SINK_WB_ACK) {
+    dt_sendDataToRequestor_fromTBE;
+    d2t_sendDataToL2_fromTBE;
+    l_popL2RequestQueue;
+  }
+
+  // Transitions from IS
+  transition({IS,IS_I}, Inv, IS_I) {
+    fi_sendInvAck;
+    l_popL2RequestQueue;
+  }
+
+  transition(PF_ISS_I, Data_all_Acks, I) {
+    deregister_waitlist;
+    df_deregisterPrepushFilter;
+    profile_Load_time;
+    s_deallocateTBE;
+    ff_deallocateCacheBlock;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(PF_ISS_I, Data_Prepush, I) {
+    deregister_waitlist;
+    df_deregisterPrepushFilter;
+    profile_Load_time;
+    se_setEarlyPrepushed;
+    s_deallocateTBE;
+    ff_deallocateCacheBlock;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(PF_ISS, DataS_fromL1, SS) {
+    deregister_waitlist;
+    // df_deregisterPrepushFilter;
+    profile_Load_time;
+    u_writeDataFromL2Response;
+    mp_markPrefetched;
+    j_sendUnblock;
+    s_deallocateTBE;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(PF_ISS_I, DataS_fromL1, I) {
+    deregister_waitlist;
+    // df_deregisterPrepushFilter;
+    profile_Load_time;
+    j_sendUnblock;
+    s_deallocateTBE;
+    ff_deallocateCacheBlock;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition({PF_ISS,PF_ISS_I}, Data_Exclusive, EE) {
+    // df_deregisterPrepushFilter;
+    deregister_waitlist;
+    profile_Load_time;
+    u_writeDataFromL2Response;
+    mp_markPrefetched;
+    jj_sendExclusiveUnblock;
+    s_deallocateTBE;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(PF_ISS, Data_all_Acks, SS) {
+    deregister_waitlist;
+    df_deregisterPrepushFilter;
+    profile_Load_time;
+    u_writeDataFromL2Response;
+    s_deallocateTBE;
+    mp_markPrefetched;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(PF_ISS, Data_Prepush, SS) {
+    deregister_waitlist;
+    df_deregisterPrepushFilter;
+    profile_Load_time;
+    u_writeDataFromL2Response;
+    se_setEarlyPrepushed;
+    s_deallocateTBE;
+    mp_markPrefetched;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition({PF_ISS, PF_ISS_I}, Inv, PF_ISS_I) {
+    fi_sendInvAck;
+    l_popL2RequestQueue;
+  }
+
+  transition(IS, Data_all_Acks, S) {
+    deregister_waitlist;
+    df_deregisterPrepushFilter;
+    profile_Load_time;
+    u_writeDataFromL2Response;
+    h_data_to_l0;
+    s_deallocateTBE;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IS, Data_all_Acks_prefetcht1, SS) {
+    deregister_waitlist;
+    df_deregisterPrepushFilter;
+    profile_Load_time;
+    unset_prefetcht1;
+    u_writeDataFromL2Response;
+    st_setTouched;
+    set_accessed_bit;
+    s_deallocateTBE;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IS, Data_Prepush, S) {
+    deregister_waitlist;
+    profile_Load_time;
+    df_deregisterPrepushFilter;
+    u_writeDataFromL2Response;
+    set_ifPrefetched;
+    se_setEarlyPrepushed;
+    st_setTouched;
+    set_accessed_bit;
+    h_data_to_l0;
+    s_deallocateTBE;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IS, Data_Prepush_prefetcht1, SS) {
+    deregister_waitlist;
+    df_deregisterPrepushFilter;
+    unset_prefetcht1;
+    profile_Load_time;
+    set_ifPrefetched;
+    u_writeDataFromL2Response;
+    se_setEarlyPrepushed;
+    st_setTouched;
+    set_accessed_bit;
+    s_deallocateTBE;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IS_I, Data_all_Acks, I) {
+    deregister_waitlist;
+    df_deregisterPrepushFilter;
+    profile_Load_time;
+    u_writeDataFromL2Response;
+    h_stale_data_to_l0;
+    s_deallocateTBE;
+    ff_deallocateCacheBlock;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IS_I, Data_all_Acks_prefetcht1, I) {
+    deregister_waitlist;
+    df_deregisterPrepushFilter;
+    profile_Load_time;
+    unset_prefetcht1;
+    u_writeDataFromL2Response;
+    st_setTouched;
+    set_accessed_bit;
+    s_deallocateTBE;
+    ff_deallocateCacheBlock;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IS_I, Data_Prepush, I) {
+    deregister_waitlist;
+    profile_Load_time;
+    df_deregisterPrepushFilter;
+    u_writeDataFromL2Response;
+    se_setEarlyPrepushed;
+    set_ifPrefetched;
+    st_setTouched;
+    set_accessed_bit;
+    h_stale_data_to_l0;
+    s_deallocateTBE;
+    ff_deallocateCacheBlock;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IS_I, Data_Prepush_prefetcht1, I) {
+    deregister_waitlist;
+    profile_Load_time;
+    df_deregisterPrepushFilter;
+    unset_prefetcht1;
+    u_writeDataFromL2Response;
+    set_ifPrefetched;
+    se_setEarlyPrepushed;
+    st_setTouched;
+    set_accessed_bit;
+    s_deallocateTBE;
+    ff_deallocateCacheBlock;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IS, DataS_fromL1, S) {
+    deregister_waitlist;
+    profile_Load_time;
+    u_writeDataFromL2Response;
+    j_sendUnblock;
+    h_data_to_l0;
+    s_deallocateTBE;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IS, DataS_fromL1_prefetcht1, SS) {
+    deregister_waitlist;
+    df_deregisterPrepushFilter;
+    profile_Load_time;
+    u_writeDataFromL2Response;
+    unset_prefetcht1;
+    st_setTouched;
+    set_accessed_bit;
+    j_sendUnblock;
+    s_deallocateTBE;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IS_I, DataS_fromL1, I) {
+    deregister_waitlist;
+    profile_Load_time;
+    u_writeDataFromL2Response;
+    j_sendUnblock;
+    h_stale_data_to_l0;
+    s_deallocateTBE;
+    ff_deallocateCacheBlock;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IS_I, DataS_fromL1_prefetcht1, I) {
+    deregister_waitlist;
+    df_deregisterPrepushFilter;
+    profile_Load_time;
+    u_writeDataFromL2Response;
+    unset_prefetcht1;
+    st_setTouched;
+    set_accessed_bit;
+    j_sendUnblock;
+    s_deallocateTBE;
+    ff_deallocateCacheBlock;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  // directory is blocked when sending exclusive data
+  transition({IS,IS_I}, Data_Exclusive, E) {
+    // df_deregisterPrepushFilter;
+    deregister_waitlist;
+    profile_Load_time;
+    u_writeDataFromL2Response;
+    hh_xdata_to_l0;
+    jj_sendExclusiveUnblock;
+    s_deallocateTBE;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition({IS,IS_I}, Data_Exclusive_prefetcht1, EE) {
+    df_deregisterPrepushFilter;
+    deregister_waitlist;
+    profile_Load_time;
+    u_writeDataFromL2Response;
+    unset_prefetcht1;
+    jj_sendExclusiveUnblock;
+    s_deallocateTBE;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  // Transitions from IM
+  transition(IM, Inv, IM) {
+    fi_sendInvAck;
+    l_popL2RequestQueue;
+  }
+
+  transition(IM, Data, SM) {
+    deregister_waitlist;
+    u_writeDataFromL2Response;
+    q_updateAckCount;
+    o_popL2ResponseQueue;
+  }
+
+  transition(IM, Data_all_Acks, M) {
+    deregister_waitlist;
+    profile_Write_Invalidation_time;
+    u_writeDataFromL2Response;
+    cs_coherenceSanityCheck;
+    hh_xdata_to_l0;
+    jj_sendExclusiveUnblock;
+    s_deallocateTBE;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition({SM, IM}, Ack) {
+    q_updateAckCount;
+    o_popL2ResponseQueue;
+  }
+
+  transition({IM, SM}, Ack_all, M) {
+    deregister_waitlist;
+    profile_Write_Invalidation_time;
+    jj_sendExclusiveUnblock;
+    cs_coherenceSanityCheck;
+    hh_xdata_to_l0;
+    s_deallocateTBE;
+    o_popL2ResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(SM, {Inv,L0_Invalidate_Else}, SM_IL0) {
+    forward_eviction_to_L0_else;
+  }
+
+  transition(SINK_WB_ACK, Inv){
+    fi_sendInvAck;
+    l_popL2RequestQueue;
+  }
+
+  transition(SINK_WB_ACK, WB_Ack, I){
+    s_deallocateTBE;
+    o_popL2ResponseQueue;
+    ff_deallocateCacheBlock;
+    kd_wakeUpDependents;
+  }
+
+  transition({M_IL0, E_IL0}, WriteBack, MM_IL0) {
+    u_writeDataFromL0Request;
+    k_popL0RequestQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition({M_IL0, E_IL0}, L0_DataAck, MM) {
+    u_writeDataFromL0Response;
+    k_popL0RequestQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition({M, E}, L0_NewVictimDataNak, MM) {
+    u_writeDataFromL0Response;
+    k_popL0RequestQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition({M_IL0, E_IL0}, L0_NewVictimDataNak, MM_IL0) {
+    u_writeDataFromL0Response;
+    k_popL0RequestQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition({M_IL0, MM_IL0}, L0_Ack, MM) {
+    k_popL0RequestQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(E_IL0, L0_Ack, EE) {
+    k_popL0RequestQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(S_IL0, L0_Ack, SS) {
+    k_popL0RequestQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(SM_IL0, L0_Ack, IM) {
+    k_popL0RequestQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition({M_IL0, MM_IL0}, L0_Nak, M) {
+    k_popL0RequestQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(E_IL0, L0_Nak, E) {
+    k_popL0RequestQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(S_IL0, L0_Nak, S) {
+    k_popL0RequestQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(SM_IL0, L0_Nak, SM) {
+    k_popL0RequestQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition({S_IL0, M_IL0, E_IL0, SM_IL0, SM}, L0_Invalidate_Own) {
+    z0_stallAndWaitL0Queue;
+  }
+
+  transition({S_IL0, M_IL0, E_IL0}, L0_Invalidate_Prepush) {
+    zp2_stallAndWaitL2ResponseQueue;
+  }
+
+  // SM_IL0, SM requies ACK while ACKs can be blocked by the stalled prepush
+  transition({SM_IL0, SM}, L0_Invalidate_Prepush) {
+    // Drop prepush to avoid protocol deadlock
+    df_deregisterPrepushFilter;
+    dp_dropPrepushL2ResponseQueueForDeadlock;
+  }
+
+  transition({S_IL0, M_IL0, E_IL0, SM_IL0}, L0_Invalidate_Else) {
+    z2_stallAndWaitL2Queue;
+  }
+
+  transition({S_IL0, M_IL0, E_IL0, MM_IL0}, {Inv, Fwd_GETX, Fwd_GETS, Fwd_GET_INSTR}) {
+    z2_stallAndWaitL2Queue;
+  }
+
+  transition(S_IL0, L0_Nonsilent_Evict) {
+    k_popL0RequestQueue;
+  }
+
+  transition(S_IL0, L0_New_Victim, I) {
+    ff_deallocateCacheBlock;
+    k_popL0RequestQueue;
+    kd_wakeUpDependents;
+  }
+
+  // hardware transactional memory
+
+  // If a transaction has aborted, the L0 could re-request
+  // data which is in E or EE state in L1.
+  transition({EE,E}, Ifetch, E) {
+    hh_xdata_to_l0;
+    uu_profileHit;
+    st_setTouched;
+    set_accessed_bit;
+    k_popL0RequestQueue;
+  }
+
+  transition({EE,E}, {Load, GetS_Multicast_Try}, E) {
+    hh_xdata_to_l0;
+    uu_profileHit;
+    ph_observeHit;
+    st_setTouched;
+    set_accessed_bit;
+    k_popL0RequestQueue;
+  }
+
+  transition({EE,E}, {GetS_prefetcht1, GetS_prefetcht1_block, GetS_Multicast_Try_block, GetS_prefetcht1_drop, GetS_Multicast_Try_drop}) {
+    // uu_profileHit;
+    st_setTouched;
+    set_accessed_bit;
+    k_popL0RequestQueue;
+  }
+
+  // If a transaction has aborted, the L0 could re-request
+  // data which is in M or MM state in L1.
+  transition({MM,M}, {Ifetch, Load, GetS_Multicast_Try}, M) {
+    hh_xdata_to_l0;
+    uu_profileHit;
+    st_setTouched;
+    set_accessed_bit;
+    k_popL0RequestQueue;
+  } 
+  
+  transition({MM,M}, {GetS_prefetcht1, GetS_prefetcht1_block, GetS_Multicast_Try_block, GetS_prefetcht1_drop, GetS_Multicast_Try_drop}) {
+    // uu_profileHit;
+    st_setTouched;
+    set_accessed_bit;
+    k_popL0RequestQueue;
+  }
+
+  // If a transaction has aborted, the L0 could re-request
+  // data which is in M state in L1.
+  transition({E,M}, Store, M) {
+    hh_xdata_to_l0;
+    uu_profileHit;
+    // ps_setStorePattern;
+    k_popL0RequestQueue;
+  }
+
+  // A transaction may have tried to modify a cache block in M state with
+  // non-speculative (pre-transactional) data. This needs to be copied
+  // to the L1 before any further modifications occur at the L0.
+  transition({M,E}, L0_DataCopy, M) {
+    u_writeDataFromL0Request;
+    k_popL0RequestQueue;
+  }
+
+  transition({M_IL0, E_IL0}, L0_DataCopy, M_IL0) {
+    u_writeDataFromL0Request;
+    k_popL0RequestQueue;
+  }
+
+  // A NAK from the L0 means that the L0 invalidated its
+  // modified line (due to an abort) so it is therefore necessary
+  // to use the L1's correct version instead
+  transition({M_IL0, E_IL0}, L0_DataNak, MM) {
+    k_popL0RequestQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(I, {L1_Replacement, L1_Replacement_Prepush}) {
+    ff_deallocateCacheBlock;
+  }
+
+  transition({I, S, SS, E, EE, M, MM, IS, IM, SM, IS_I, M_I, SINK_WB_ACK, S_IL0, E_IL0, M_IL0, MM_IL0, SM_IL0, PF_ISS, PF_ISS_I}, Config_Req_Evict_VNR) {
+    update_share_pc_table;
+    l_popL2RequestQueue;
+  }
+
+  transition({I, S, SS, E, EE, M, MM, IS, IM, SM, IS_I, M_I, SINK_WB_ACK, S_IL0, E_IL0, M_IL0, MM_IL0, SM_IL0, PF_ISS, PF_ISS_I}, Config_Req_Allo_VNR) {
+    update_share_pc_table;
+    // inform_followers_if_leader;
+    l_popL2RequestQueue;
+  }
+
+  transition({I, S, SS, E, EE, M, MM, IS, IM, SM, IS_I, M_I, SINK_WB_ACK, S_IL0, E_IL0, M_IL0, MM_IL0, SM_IL0, PF_ISS, PF_ISS_I}, Config_Req_Evict_VND) {
+    update_share_pc_table;
+    o_popL2ResponseQueue;
+  }
+
+  transition({I, S, SS, E, EE, M, MM, IS, IM, SM, IS_I, M_I, SINK_WB_ACK, S_IL0, E_IL0, M_IL0, MM_IL0, SM_IL0, PF_ISS, PF_ISS_I}, Config_Req_Allo_VND) {
+    update_share_pc_table;
+    o_popL2ResponseQueue;
+  }
+
+  transition({I, S, SS, E, EE, M, MM, IS, IM, SM, IS_I, M_I, SINK_WB_ACK, S_IL0, E_IL0, M_IL0, MM_IL0, SM_IL0, PF_ISS, PF_ISS_I}, Config_Req_Inv_VNR) {
+    inv_share_pc_table;
+    l_popL2RequestQueue;
+  }
+
+  transition({I, S, SS, E, EE, M, MM, IS, IM, SM, IS_I, M_I, SINK_WB_ACK, S_IL0, E_IL0, M_IL0, MM_IL0, SM_IL0, PF_ISS, PF_ISS_I}, Config_Req_Inv_VND) {
+    inv_share_pc_table;
+    o_popL2ResponseQueue;
+  }
+
+  transition({I, S, SS, E, EE, M, MM, IS, IM, SM, IS_I, M_I, SINK_WB_ACK, S_IL0, E_IL0, M_IL0, MM_IL0, SM_IL0, PF_ISS, PF_ISS_I}, Config_Req_Inv_VNR_Drop) {
+    l_popL2RequestQueue;
+  }
+
+  transition({I, S, SS, E, EE, M, MM, IS, IM, SM, IS_I, M_I, SINK_WB_ACK, S_IL0, E_IL0, M_IL0, MM_IL0, SM_IL0, PF_ISS, PF_ISS_I}, Config_Req_Inv_VND_Drop) {
+    o_popL2ResponseQueue;
+  }
+
+  transition({I, S, SS, E, EE, M, MM, IS, IM, SM, IS_I, M_I, SINK_WB_ACK, S_IL0, E_IL0, M_IL0, MM_IL0, SM_IL0, PF_ISS, PF_ISS_I}, Config_Single) {
+    update_single_pc_table;
+    l_popL2RequestQueue;
+  }
+
+  transition({S_IL0, M_IL0, E_IL0, SM_IL0, SM}, PF_L0_Invalidate_Own) {
+    zp_stallAndWaitPrefetchQueue;
+  }
+
+  // transition({S,SS,E,EE,M,MM}, {PF_Load}) {
+  //   pph_observePfCached;
+  //   kp_popPrefetchQueue;
+  // }
+
+  // transition({IS,PF_ISS,IM,SM,IS_I,PF_ISS_I,M_I,SINK_WB_ACK,S_IL0,E_IL0,M_IL0,MM_IL0,SM_IL0},
+  //            {PF_Load}) {
+  //   pph_observePfTransient;
+  //   kp_popPrefetchQueue;
+  // }
+
+  transition({S,SS,E,EE,M,MM,IS}, {PF_Load, PF_Load_MulticastTry, PF_Load_Wait}) {
+    pph_observePfCached;
+    kp_popPrefetchQueue;
+  }
+
+  transition({PF_ISS,IM,SM,IS_I,PF_ISS_I,M_I,SINK_WB_ACK,S_IL0,E_IL0,M_IL0,MM_IL0,SM_IL0},
+             {PF_Load, PF_Load_MulticastTry, PF_Load_Wait}) {
+    pph_observePfTransient;
+    kp_popPrefetchQueue;
+  }
+
+  transition({PF_ISS, IS}, Timeout){
+    a_issueTimeoutPfGETS;
+    drop_top_waitlist;
+  }
+
+  transition(PF_ISS_I, Timeout){
+    a_issueTimeoutPfGETS;
+    drop_top_waitlist;
+  }
+
+  transition(S, Timeout){
+    drop_top_waitlist;
+  }
+
+  transition({IS, IS_I, PF_ISS, PF_ISS_I}, SwitchHost_Request){
+    a_issueSwitchHostGETS;
+    deregister_guesttohost_request;
+  }
+
+  transition({I, S, SS, E, EE, M, MM, IS, IM, SM, IS_I, M_I, SINK_WB_ACK, S_IL0, E_IL0, M_IL0, MM_IL0, SM_IL0}, Demand_Wait) {
+    z0_stallAndWaitL0Queue;
+  }
+
+  transition({PF_ISS, PF_ISS_I}, Demand_Wait) {
+    ppm_observePfMiss;
+    z0_stallAndWaitL0Queue;
+  }
+}

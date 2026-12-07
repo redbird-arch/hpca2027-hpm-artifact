@@ -1,0 +1,9 @@
+protocol "MESI_Three_Level_DynPrepush";
+include "RubySlicc_DynPrepush_interfaces.slicc";
+include "MESI_Two_Level_DynPrepush-msg.sm";
+include "MESI_Three_Level_DynPrepush-msg.sm";
+include "MESI_Three_Level_DynPrepush-L0cache.sm";
+include "MESI_Three_Level_DynPrepush-L1cache-WithWaitTable.sm";
+include "MESI_Two_Level_DynPrepush-L2cache.sm";
+include "MESI_Two_Level_DynPrepush-dir.sm";
+include "MESI_Two_Level-dma.sm";
