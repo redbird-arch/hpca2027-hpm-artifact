@@ -178,8 +178,8 @@ def get_command(args, cmd, options):
             command.append(f"--timeout_switch_threshold={args.timeout_switch_threshold}")
         else:
             if args.num_cpus == 16:
-                command.append("--timeout_threshold=512")
-                command.append("--timeout_switch_threshold=16384")
+                command.append("--timeout_threshold=256")
+                command.append("--timeout_switch_threshold=65536")
             elif args.num_cpus == 64:
                 command.append("--timeout_threshold=1024")
                 command.append("--timeout_switch_threshold=16384")
